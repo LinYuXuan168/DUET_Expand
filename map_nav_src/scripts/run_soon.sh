@@ -1,3 +1,4 @@
+DATA_ROOT=../datasets
 
 train_alg=dagger
 
@@ -60,7 +61,7 @@ flag="--root_dir ${DATA_ROOT}
 
 CUDA_VISIBLE_DEVICES='0' python soon/main.py $flag  \
       --tokenizer bert \
-      --bert_ckpt_file '' \
+      --bert_ckpt_file 'put the pretrained model (see pretrain_src) here' \
       --eval_first
 
 # test
