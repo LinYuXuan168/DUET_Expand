@@ -365,7 +365,7 @@ class R2RTextPathData(ReverieTextPathData):
     def get_scanvp_feature(self, scan, viewpoint):
         key = '%s_%s' % (scan, viewpoint)
         if self.in_memory and key in self._feature_store:
-            view_fts = self._feature_store[key]
+            view_fts = self._feature_store[key] 
         else:
             with h5py.File(self.img_ft_file, 'r') as f:
                 view_fts = f[key][...].astype(np.float32)
@@ -458,6 +458,13 @@ class R2RTextPathData(ReverieTextPathData):
             )
             outs['global_act_labels'] = global_act_label
             outs['local_act_labels'] = local_act_label
+
+            # local position in unvisited viewpoints
+            local_vp = end_vp
+            for k, cand_vp in enumerate(gmap_vpids):
+                if cand_vp == local_vp:
+                    outs['lpr_labels'] = k
+                    break
 
         if return_img_probs:
             # TODO: whether adding gmap img probs

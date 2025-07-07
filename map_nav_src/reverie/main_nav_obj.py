@@ -4,6 +4,13 @@ import time
 import numpy as np
 from collections import defaultdict
 
+import sys
+from pathlib import Path
+
+# Add the parent directory to sys.path to find mymodule
+parent_dir = str(Path(__file__).resolve().parent.parent)
+sys.path.append(parent_dir)
+
 import torch
 from tensorboardX import SummaryWriter
 
@@ -271,6 +278,7 @@ def valid(args, train_env, val_envs, rank=-1):
 
 def main():
     args = parse_args()
+    args.cvae_pre_ns = True
 
     if args.world_size > 1:
         rank = init_distributed(args)

@@ -482,11 +482,12 @@ class ImageEmbeddings(nn.Module):
 
     def forward(
         self, traj_view_img_fts, traj_obj_img_fts, traj_loc_fts, traj_nav_types, 
-        traj_step_lens, traj_vp_view_lens, traj_vp_obj_lens, type_embed_layer
+        traj_step_lens, traj_vp_view_lens, traj_vp_obj_lens, type_embed_layer, lpr_task=False
     ):
         device = traj_view_img_fts.device
         has_obj = traj_obj_img_fts is not None
 
+        # 获取轨迹上所有viewpoint的pano的embeding
         traj_view_img_embeds = self.img_layer_norm(self.img_linear(traj_view_img_fts))
 
         if has_obj:
@@ -587,7 +588,11 @@ class GlobalMapEncoder(nn.Module):
             max_vp_len = max(split_traj_vp_lens[i])
             i_traj_embeds = split_traj_embeds[i][:, :max_vp_len] * vp_masks.unsqueeze(2)
             for t in range(len(split_traj_embeds[i])):
+
+                # 所有轨迹上的所有viewpoint加权求平均
                 visited_vp_fts[traj_vpids[i][t]] = torch.sum(i_traj_embeds[t], 0) / split_traj_vp_lens[i][t]
+
+                # 可选择的导航节点
                 for j, vp in enumerate(traj_cand_vpids[i][t]):
                     if vp not in visited_vp_fts:
                         unvisited_vp_fts.setdefault(vp, [])
@@ -663,7 +668,7 @@ class GlocalTextPathCMT(BertPreTrainedModel):
         self, txt_ids, txt_lens, traj_view_img_fts, traj_obj_img_fts, traj_loc_fts, traj_nav_types, 
         traj_step_lens, traj_vp_view_lens, traj_vp_obj_lens, traj_vpids, traj_cand_vpids,
         gmap_lens, gmap_step_ids, gmap_pos_fts, gmap_pair_dists, gmap_vpids, vp_pos_fts,
-        return_gmap_embeds=True
+        return_gmap_embeds=True, return_global_gmap_embeds=False
     ):        
         # text embedding
         txt_token_type_ids = torch.zeros_like(txt_ids)
@@ -679,14 +684,20 @@ class GlocalTextPathCMT(BertPreTrainedModel):
         )
         
         # gmap embeds
-        if return_gmap_embeds:
+        gmap_embeds = None
+        if not return_global_gmap_embeds:
+            if return_gmap_embeds:
+                gmap_embeds = self.global_encoder(
+                    txt_embeds, txt_masks,
+                    split_traj_embeds, split_traj_vp_lens, traj_vpids, traj_cand_vpids, gmap_vpids,
+                    gmap_step_ids, gmap_pos_fts, gmap_lens, graph_sprels=gmap_pair_dists,
+                )
+        else:
             gmap_embeds = self.global_encoder(
                 txt_embeds, txt_masks,
                 split_traj_embeds, split_traj_vp_lens, traj_vpids, traj_cand_vpids, gmap_vpids,
-                gmap_step_ids, gmap_pos_fts, gmap_lens, graph_sprels=gmap_pair_dists,
+                gmap_step_ids, gmap_pos_fts, gmap_lens, graph_sprels=gmap_pair_dists, 
             )
-        else:
-            gmap_embeds = None
 
         # vp embeds
         vp_embeds = self.local_encoder(

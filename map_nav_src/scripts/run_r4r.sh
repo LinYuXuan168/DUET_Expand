@@ -1,3 +1,4 @@
+#DATA_ROOT=../datasets
 
 train_alg=dagger
 
@@ -11,7 +12,7 @@ seed=0
 
 name=${train_alg}-${features}
 name=${name}-seed.${seed}
-name=${name}-init.aug.45k
+name=${name}-init.aug.82500_bt${batch_size}-r4r-test
 
 outdir=${DATA_ROOT}/R2R/exprs_map/finetune/${name}
 
@@ -56,11 +57,11 @@ flag="--root_dir ${DATA_ROOT}
 # train
 CUDA_VISIBLE_DEVICES='0' python r2r/main_nav.py $flag  \
       --tokenizer bert \
-      --bert_ckpt_file 'put the pretrained model (see pretrain_src) here' \
+      --bert_ckpt_file ../datasets/R2R/exprs_map/pretrain/cmt-vitbase-mlm.mrc.sap-init.lxmert-aug.speaker/ckpts/model_step_82500.pt \
       --eval_first
 
 # test
 CUDA_VISIBLE_DEVICES='0' python r2r/main_nav.py $flag  \
       --tokenizer bert \
-      --resume_file ../datasets/R2R/trained_models/best_val_unseen \
+      --resume_file ../datasets/R2R/exprs_map/pretrain/cmt-vitbase-mlm.mrc.sap-init.lxmert-aug.speaker/ckpts/model_step_82500.pt \
       --test --submit

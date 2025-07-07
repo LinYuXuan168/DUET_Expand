@@ -55,6 +55,8 @@ def get_vlnbert_models(args, config=None):
     vis_config.output_attentions = True
     vis_config.pred_head_dropout_prob = 0.1
     vis_config.use_lang2visn_attn = False
+
+    vis_config.cvae_pre_ns = args.cvae_pre_ns
         
     visual_model = GlocalTextPathNavCMT.from_pretrained(
         pretrained_model_name_or_path=None, 

@@ -36,6 +36,10 @@ class VLNBert(nn.Module):
             outs = self.vln_bert(mode, batch)
             return outs
 
+        elif mode == 'final_action':
+            outs = self.vln_bert(mode, batch)
+            return outs
+
         else:
             raise NotImplementedError('wrong mode: %s'%mode)
 

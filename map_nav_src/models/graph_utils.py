@@ -102,13 +102,27 @@ class GraphMap(object):
         self.node_stop_scores = {}  # {viewpoint: prob}
         self.node_nav_scores = {}   # {viewpoint: {t: prob}}
         self.node_step_ids = {}
+        self.node_state_fts = {}
+        self.node_img_fts = {}
 
     def update_graph(self, ob):
         self.node_positions[ob['viewpoint']] = ob['position']
+        if ob['viewpoint'] not in self.node_state_fts:
+            view_state_fts = ob['feature'][:,:768].mean(axis=0)
+            obj_state_fts = ob['obj_img_fts'].mean(axis=0)
+            state_fts = np.concatenate([view_state_fts, obj_state_fts])
+            self.node_state_fts[ob['viewpoint']] = state_fts
+            if ob['viewpoint'] not in self.node_img_fts:
+                self.node_img_fts[ob['viewpoint']] = state_fts
+
         for cc in ob['candidate']:
             self.node_positions[cc['viewpointId']] = cc['position']
             dist = calc_position_distance(ob['position'], cc['position'])
             self.graph.add_edge(ob['viewpoint'], cc['viewpointId'], dist)
+            if cc['viewpointId'] not in self.node_state_fts:
+                self.node_state_fts[cc['viewpointId']] = cc['cand_state_fts']
+            if cc['viewpointId'] not in self.node_img_fts:
+                self.node_img_fts[cc['viewpointId']] = cc['feature'][:768]
         self.graph.update(ob['viewpoint'])
 
     def update_node_embed(self, vp, embed, rewrite=False):
@@ -146,6 +160,19 @@ class GraphMap(object):
         rel_dists = np.array(rel_dists).astype(np.float32)
         rel_ang_fts = get_angle_fts(rel_angles[:, 0], rel_angles[:, 1], angle_feat_size)
         return np.concatenate([rel_ang_fts, rel_dists], 1)
+
+    def get_node_state_fts(self, vp):
+        if vp in self.node_state_fts:
+            return self.node_state_fts[vp]
+        else:
+            return np.zeros((1536,))
+        
+    def get_node_img_fts(self, vp):
+        if vp in self.node_img_fts:
+            return self.node_img_fts[vp]
+        else:
+            return np.zeros((768,))
+
 
     def save_to_json(self):
         nodes = {}

@@ -109,6 +109,8 @@ class Seq2SeqAgent(BaseAgent):
         self.default_gpu = is_default_gpu(self.args)
         self.rank = rank
 
+        self.cvae_pre_ns = self.args.cvae_pre_ns
+
         # Models
         self._build_model()
 
@@ -116,8 +118,14 @@ class Seq2SeqAgent(BaseAgent):
             self.vln_bert = DDP(self.vln_bert, device_ids=[self.rank], find_unused_parameters=True)
             self.critic = DDP(self.critic, device_ids=[self.rank], find_unused_parameters=True)
 
-        self.models = (self.vln_bert, self.critic)
         self.device = torch.device('cuda:%d'%self.rank) 
+        if self.cvae_pre_ns:
+            self.models = (self.vln_bert, self.critic, self.cvae)
+        else:
+            self.models = (self.vln_bert, self.critic)
+
+        self.total_iter = 200000
+        self.now_iter = 0
 
         # Optimizers
         if self.args.optim == 'rms':
@@ -135,7 +143,13 @@ class Seq2SeqAgent(BaseAgent):
 
         self.vln_bert_optimizer = optimizer(self.vln_bert.parameters(), lr=self.args.lr)
         self.critic_optimizer = optimizer(self.critic.parameters(), lr=self.args.lr)
-        self.optimizers = (self.vln_bert_optimizer, self.critic_optimizer)
+        
+        if self.cvae_pre_ns:
+            self.cvae_optimizer = optimizer(self.cvae.parameters(), lr=self.args.lr)
+            self.optimizers = (self.vln_bert_optimizer, self.critic_optimizer, self.cvae_optimizer)
+            self.cvae_criterion = nn.MSELoss()
+        else:
+            self.optimizers = (self.vln_bert_optimizer, self.critic_optimizer)
 
         # Evaluations
         self.criterion = nn.CrossEntropyLoss(ignore_index=self.args.ignoreid, reduction='sum')
@@ -153,9 +167,13 @@ class Seq2SeqAgent(BaseAgent):
         if use_dropout:
             self.vln_bert.train()
             self.critic.train()
+            if self.cvae_pre_ns:
+                self.cvae.train()
         else:
             self.vln_bert.eval()
             self.critic.eval()
+            if self.cvae_pre_ns:
+                self.cvae.eval()
         if viz:
             super().test_viz(iters=iters)
         else:
@@ -167,14 +185,19 @@ class Seq2SeqAgent(BaseAgent):
 
         self.vln_bert.train()
         self.critic.train()
+        if self.cvae_pre_ns:
+            self.cvae.train()
+            self.cvae_losses = []
 
         self.losses = []
         for iter in range(1, n_iters + 1):
+            self.now_iter += 1
 
             self.vln_bert_optimizer.zero_grad()
             self.critic_optimizer.zero_grad()
 
             self.loss = 0
+            self.cvae_loss = 0
 
             if self.args.train_alg == 'imitation':
                 self.feedback = 'teacher'
@@ -199,13 +222,16 @@ class Seq2SeqAgent(BaseAgent):
                 self.rollout(train_ml=None, train_rl=True, **kwargs)
 
             #print(self.rank, iter, self.loss)
-            self.loss.backward()
+            self.loss.backward(retain_graph=True)
+            if self.cvae_pre_ns and (self.now_iter % 2000 < 200):
+                self.cvae_loss.backward()
+                self.cvae_optimizer.step()
 
             torch.nn.utils.clip_grad_norm_(self.vln_bert.parameters(), 40.)
 
             self.vln_bert_optimizer.step()
             self.critic_optimizer.step()
-
+            
             if self.args.aug is None:
                 print_progress(iter, n_iters+1, prefix='Progress:', suffix='Complete', bar_length=50)
 
@@ -222,6 +248,8 @@ class Seq2SeqAgent(BaseAgent):
             }
         all_tuple = [("vln_bert", self.vln_bert, self.vln_bert_optimizer),
                      ("critic", self.critic, self.critic_optimizer)]
+        if self.cvae_pre_ns:
+            all_tuple.append(("cvae", self.cvae, self.cvae_optimizer))
         for param in all_tuple:
             create_state(*param)
         torch.save(states, path)
@@ -256,6 +284,10 @@ class Seq2SeqAgent(BaseAgent):
                 optimizer.load_state_dict(states[name]['optimizer'])
         all_tuple = [("vln_bert", self.vln_bert, self.vln_bert_optimizer),
                      ("critic", self.critic, self.critic_optimizer)]
+        
+        if self.cvae_pre_ns:
+            all_tuple.append(("cvae", self.cvae, self.cvae_optimizer))
+
         for param in all_tuple:
             recover_state(*param)
         return states['vln_bert']['epoch'] - 1

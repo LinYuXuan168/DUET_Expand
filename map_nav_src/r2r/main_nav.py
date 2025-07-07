@@ -7,6 +7,13 @@ from collections import defaultdict
 import torch
 from tensorboardX import SummaryWriter
 
+import sys
+current_dir = os.path.dirname(__file__)
+print(current_dir)
+sys.path.append(os.getcwd())
+
+print()
+
 from utils.misc import set_random_seed
 from utils.logger import write_to_record_file, print_progress, timeSince
 from utils.distributed import init_distributed, is_default_gpu

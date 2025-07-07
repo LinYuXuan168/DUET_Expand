@@ -9,10 +9,11 @@ obj_ft_dim=768
 
 ngpus=1
 seed=0
+batch_size=2
 
 name=${train_alg}-${features}
 name=${name}-seed.${seed}
-name=${name}-init.aug.45k
+name=${name}-init.aug.82500_bt${batch_size}-test
 
 outdir=${DATA_ROOT}/R2R/exprs_map/finetune/${name}
 
@@ -37,7 +38,7 @@ flag="--root_dir ${DATA_ROOT}
       --max_action_len 15
       --max_instr_len 200
 
-      --batch_size 8
+      --batch_size ${batch_size}
       --lr 1e-5
       --iters 200000
       --log_every 1000
@@ -51,17 +52,22 @@ flag="--root_dir ${DATA_ROOT}
 
       --feat_dropout 0.4
       --dropout 0.5
-      
+
       --gamma 0."
 
 # train
 CUDA_VISIBLE_DEVICES='0' python r2r/main_nav.py $flag  \
       --tokenizer bert \
-      --bert_ckpt_file 'put the pretrained model (see pretrain_src) here' \
-      --eval_first
+      --eval_first \
+      --bert_ckpt_file '../datasets/R2R/exprs_map/pretrain/cmt-vitbase-mlm.mrc.sap-init.lxmert-aug.speaker/ckpts/model_step_82500.pt'
+      # --bert_ckpt_file '/home/tl/VLN-DUET/datasets/R2R/exprs_map/pretrain/test1gpus-change-coarse-embedding/ckpts/model_step_90000.pt'
+      
+      
+      
 
 # test
 CUDA_VISIBLE_DEVICES='0' python r2r/main_nav.py $flag  \
       --tokenizer bert \
-      --resume_file ../datasets/R2R/trained_models/best_val_unseen \
+      --resume_file "${outdir}/ckpts/best_val_unseen" \
       --test --submit
+      # --resume_file ../datasets/R2R/trained_models/best_val_unseen \

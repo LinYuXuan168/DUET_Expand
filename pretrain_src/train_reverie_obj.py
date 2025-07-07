@@ -55,7 +55,7 @@ def create_dataloaders(
             task_dataset = OGDataset(nav_db, tok)
             task_collate_fn = og_collate
         else:
-            raise ValueError(f'Undefined task {task}')
+            raise ValueError(f'Undefined task {task_name}')
 
         LOGGER.info(f"{task_name}: {len(task_dataset)} samples loaded")
 

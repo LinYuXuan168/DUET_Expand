@@ -31,7 +31,8 @@ from data.dataset import R2RTextPathData
 from data.tasks import (
     MlmDataset, mlm_collate,
     MrcDataset, mrc_collate,
-    SapDataset, sap_collate)
+    SapDataset, sap_collate,
+    LprDataset, lpr_collate)
 
 from model.pretrain_cmt import GlocalTextPathCMTPreTraining
 
@@ -49,6 +50,9 @@ def create_dataloaders(
             task_collate_fn = mrc_collate
         elif task_name == 'sap':
             task_dataset = SapDataset(nav_db, tok, end_vp_pos_ratio=0.2)
+            task_collate_fn = sap_collate
+        elif task_name == 'lpr':
+            task_dataset = LprDataset(nav_db, tok, end_vp_pos_ratio=0.2)
             task_collate_fn = sap_collate
         else:
             raise ValueError(f'Undefined task {task}')
@@ -100,6 +104,8 @@ def main(opts):
         model_config.pretrain_tasks.extend(train_dataset_config['tasks'])
     model_config.pretrain_tasks = set(model_config.pretrain_tasks)
 
+    model_config.pretrain_tasks.add('lpr')
+
     tokenizer = AutoTokenizer.from_pretrained(model_config.lang_bert_name)
 
     # Prepare model
@@ -119,7 +125,7 @@ def main(opts):
             del tmp
         elif opts.init_pretrained == 'lxmert':
             tmp = torch.load(
-                '../datasets/pretrained/LXMERT/model_LXRT.pth', 
+                '../datasets/pretrained/LXMERT/model_LXRT.pth',
                 map_location=lambda storage, loc: storage
             )
             for param_name, param in tmp.items():
@@ -151,6 +157,11 @@ def main(opts):
     
     # load data training set
     data_cfg = EasyDict(opts.train_datasets['R2R'])
+
+    # add lpr pretrain task
+    data_cfg['tasks'].append('lpr')
+    data_cfg.mix_ratio.append(1)
+
     train_nav_db = R2RTextPathData(
         data_cfg.train_traj_files, data_cfg.img_ft_file,
         data_cfg.scanvp_cands_file, data_cfg.connectivity_dir,
@@ -334,6 +345,8 @@ def validate(model, val_dataloaders, setname=''):
             val_log = validate_mrc(model, loader)
         elif task.startswith('sap'):
             val_log = validate_sap(model, loader)
+        elif task.startswith('lpr'):
+            val_log = validate_lpr(model, loader)
         else:
             raise ValueError(f'Undefined task {task}')
         val_log = {f'val{setname}_{task}_{k}': v for k, v in val_log.items()}
@@ -437,6 +450,41 @@ def validate_sap(model, val_loader):
     LOGGER.info(f"validation finished in {int(tot_time)} seconds, "
                 f"gacc: {gacc*100:.2f}, lacc: {lacc*100:.2f}, facc: {facc*100:.2f}")
     return val_log
+
+@torch.no_grad()
+def validate_lpr(model, val_loader):
+    LOGGER.info("start running LPR validation...")
+    val_gloss, val_lloss, val_floss = 0, 0, 0
+    n_gcorrect, n_lcorrect, n_fcorrect = 0, 0, 0
+    n_data = 0
+    st = time.time()
+    for i, batch in enumerate(val_loader):
+        global_logits, local_logits, fused_logits, lpr_labels = \
+            model(batch, task='lpr', compute_loss=False)
+        val_gloss += F.cross_entropy(global_logits, lpr_labels, reduction='sum').data.item()
+        val_lloss += F.cross_entropy(local_logits, lpr_labels, reduction='sum').data.item()
+        val_floss += F.cross_entropy(fused_logits, lpr_labels, reduction='sum').data.item()
+        n_gcorrect += torch.sum(torch.argmax(global_logits, 1) == lpr_labels).item()
+        n_lcorrect += torch.sum(torch.argmax(local_logits, 1) == lpr_labels).item()
+        n_fcorrect += torch.sum(torch.argmax(fused_logits, 1) == lpr_labels).item()
+        n_data += len(lpr_labels)
+
+    n_data = sum(all_gather(n_data))
+    val_gloss = sum(all_gather(val_gloss)) / n_data
+    val_lloss = sum(all_gather(val_lloss)) / n_data
+    val_floss = sum(all_gather(val_floss)) / n_data
+    gacc = sum(all_gather(n_gcorrect)) / n_data
+    lacc = sum(all_gather(n_lcorrect)) / n_data
+    facc = sum(all_gather(n_fcorrect)) / n_data
+    
+    tot_time = time.time()-st
+    val_log = {'gloss': val_gloss, 'lloss': val_lloss, 'floss': val_floss,
+               'gacc': gacc, 'lacc': lacc, 'facc': facc,
+               'tok_per_s': n_data/tot_time}
+    LOGGER.info(f"validation finished in {int(tot_time)} seconds, "
+                f"gacc: {gacc*100:.2f}, lacc: {lacc*100:.2f}, facc: {facc*100:.2f}")
+    return val_log
+
 
 def build_args():
     parser = load_parser()

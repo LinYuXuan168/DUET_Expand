@@ -7,6 +7,13 @@ from collections import defaultdict
 import torch
 from tensorboardX import SummaryWriter
 
+import sys
+from pathlib import Path
+
+# Add the parent directory to sys.path to find mymodule
+parent_dir = str(Path(__file__).resolve().parent.parent)
+sys.path.append(parent_dir)
+
 from utils.misc import set_random_seed
 from utils.logger import write_to_record_file, print_progress, timeSince
 from utils.distributed import init_distributed, is_default_gpu

@@ -676,6 +676,9 @@ class GlocalTextPathNavCMT(BertPreTrainedModel):
             self.sap_fuse_linear = None
         if self.config.obj_feat_size > 0:
             self.og_head = ClsPrediction(self.config.hidden_size)
+
+        if self.config.cvae_pre_ns:
+            self.crosspredstate = CrossPredState()
         
         self.init_weights()
         
@@ -829,6 +832,63 @@ class GlocalTextPathNavCMT(BertPreTrainedModel):
             'obj_logits': obj_logits,
         }
         return outs
+    
+    def forward_final_action_per_step(
+        self, gmap_embeds, vp_embeds, gmap_masks, gmap_visited_masks, gmap_vpids,
+            vp_nav_masks, obj_logits, vp_cand_vpids, pred_node_pano_fts
+    ):
+        batch_size = gmap_embeds.size(0)
+        
+        gmap_embeds = self.crosspredstate(gmap_embeds, pred_node_pano_fts)
+
+        # navigation logits
+        if self.sap_fuse_linear is None:
+            fuse_weights = 0.5
+        else:
+            fuse_weights = torch.sigmoid(self.sap_fuse_linear(
+                torch.cat([gmap_embeds[:, 0], vp_embeds[:, 0]], 1)
+            ))
+        # print(fuse_weights)
+
+        global_logits = self.global_sap_head(gmap_embeds).squeeze(2) * fuse_weights
+        global_logits.masked_fill_(gmap_visited_masks, -float('inf'))
+        global_logits.masked_fill_(gmap_masks.logical_not(), -float('inf'))
+        # print('global', torch.softmax(global_logits, 1)[0], global_logits[0])
+
+        local_logits = self.local_sap_head(vp_embeds).squeeze(2) * (1 - fuse_weights)
+        local_logits.masked_fill_(vp_nav_masks.logical_not(), -float('inf'))
+        # print('local', torch.softmax(local_logits, 1)[0], local_logits[0])
+
+        # fusion
+        fused_logits = torch.clone(global_logits)
+        fused_logits[:, 0] += local_logits[:, 0]   # stop
+        for i in range(batch_size):
+            visited_nodes = set([vp for vp, mask in zip(gmap_vpids[i], gmap_visited_masks[i]) if mask])
+            tmp = {}
+            bw_logits = 0
+            for j, cand_vpid in enumerate(vp_cand_vpids[i]):
+                if j > 0:
+                    if cand_vpid in visited_nodes:
+                        bw_logits += local_logits[i, j]
+                    else:
+                        tmp[cand_vpid] = local_logits[i, j]
+            for j, vp in enumerate(gmap_vpids[i]):
+                if j > 0 and vp not in visited_nodes:
+                    if vp in tmp:
+                        fused_logits[i, j] += tmp[vp]
+                    else:
+                        fused_logits[i, j] += bw_logits
+        # print('fused', torch.softmax(fused_logits, 1)[0], fused_logits[0])
+
+        outs = {
+            'gmap_embeds': gmap_embeds,
+            'vp_embeds': vp_embeds,
+            'global_logits': global_logits,
+            'local_logits': local_logits,
+            'fused_logits': fused_logits,
+            'obj_logits': obj_logits,
+        }
+        return outs
 
     def forward(self, mode, batch, **kwargs):
         if mode == 'language':
@@ -851,5 +911,46 @@ class GlocalTextPathNavCMT(BertPreTrainedModel):
                 batch['vp_nav_masks'], batch['vp_obj_masks'], batch['vp_cand_vpids'],
             )
 
+        elif mode == 'final_action':
+            return self.forward_final_action_per_step(
+                batch['gmap_embeds'], batch['vp_embeds'], batch['gmap_masks'], 
+                batch['gmap_visited_masks'], batch['gmap_vpids'], batch['vp_nav_masks'], 
+                batch['obj_logits'], batch['vp_cand_vpids'], batch['pred_action_pano_fts']
+            )
+
             
-       
+class CrossPredState(nn.Module):
+    def __init__(self, num_layers=3, d_q=768, d_kv=768, num_heads=8):
+        super().__init__()
+        self.attention_layers = nn.ModuleList([
+            nn.MultiheadAttention(
+                embed_dim=d_q,
+                num_heads=num_heads,
+                kdim=d_kv,
+                vdim=d_kv,
+                batch_first=True
+            )
+            for _ in range(num_layers)
+        ])
+        
+    def forward(self, gmap_embeding, pred_state_fts):
+        """
+        Args:
+            gmap_embeding: (batch_size, num_nodes, 768) 节点特征
+            pred_state_fts: (batch_size, 1, 768) 预测状态特征
+        Returns:
+            enhanced_emb: (batch_size, num_nodes, 768) 增强后的节点特征
+        """
+        residual = gmap_embeding  # 保存初始输入
+        for att_layer in self.attention_layers:
+            # 注意力计算
+            out, _ = att_layer(
+                query=gmap_embeding,
+                key=pred_state_fts,
+                value=pred_state_fts,
+                need_weights=False
+            )
+            # 残差连接：out + residual
+            gmap_embeding = out + residual
+            residual = gmap_embeding  # 更新残差（可选）
+        return gmap_embeding

@@ -22,6 +22,7 @@ from .agent_base import Seq2SeqAgent
 from models.graph_utils import GraphMap
 from models.model import VLNBert, Critic
 from models.ops import pad_tensors_wgrad
+from models.cvae import AutoEncoderModel, ConditionalVAE, extract_encoder_weights
 
 
 class GMapObjectNavAgent(Seq2SeqAgent):
@@ -31,6 +32,16 @@ class GMapObjectNavAgent(Seq2SeqAgent):
         self.critic = Critic(self.args).cuda()
         # buffer
         self.scanvp_cands = {}
+
+        if self.cvae_pre_ns:
+            encoder_weights = extract_encoder_weights('/home/tl/VLN-DUET/datasets/REVERIE/pretrain_cvae/vae_latent_768.pth')
+            self.freeze_encoder = AutoEncoderModel(in_channels=1, latent_dim=768).cuda()
+            self.freeze_encoder.load_state_dict(encoder_weights, strict=False)
+            self.freeze_encoder.eval()
+            # for param in self.freeze_encoder.parameters():
+            #     param.requires_grad_(False)
+
+            self.cvae = ConditionalVAE().cuda()
 
     def _language_variable(self, obs):
         seq_lengths = [len(ob['instr_encoding']) for ob in obs]
@@ -358,7 +369,33 @@ class GMapObjectNavAgent(Seq2SeqAgent):
                 'txt_embeds': txt_embeds,
                 'txt_masks': language_inputs['txt_masks'],
             })
-            nav_outs = self.vln_bert('navigation', nav_inputs)
+
+            if self.cvae_pre_ns:
+                # predict the first action and get condition features
+                a1_nav_out = self.vln_bert('navigation', nav_inputs)
+                
+                # get fts
+                a1_nav_logits = a1_nav_out['fused_logits']
+                _, a_t = a1_nav_logits.max(1)        # student forcing - argmax
+                a_t = a_t.detach()
+                a1_nav_vpids = [vps[i] for vps, i in zip(nav_inputs['gmap_vpids'], a_t)]
+
+                # predict next state pano features
+                a1_gmap_embeds = torch.stack([gmap_embed[i] for gmap_embed, i in zip(a1_nav_out['gmap_embeds'], a_t)])
+                part_view_fts = []
+                # for ob, i in zip(obs, a_t)
+                part_view_fts = torch.tensor([gmap.get_node_img_fts(vp) for gmap, vp in zip(gmaps, a1_nav_vpids)], dtype=torch.float32).cuda()
+                pred_action_pano_fts, mu1, log_var1 = self.cvae(part_view_fts, nav_inputs['txt_embeds'], nav_inputs['txt_masks'], a1_gmap_embeds)
+
+                a1_pano_fts = pred_action_pano_fts.clone().detach()
+                nav_inputs['pred_action_pano_fts'] = a1_pano_fts
+                nav_inputs.update(a1_nav_out)
+
+                # make the final action
+                nav_outs = self.vln_bert('final_action', nav_inputs)
+            
+            else:
+                nav_outs = self.vln_bert('navigation', nav_inputs)
 
             if self.args.fusion == 'local':
                 nav_logits = nav_outs['local_logits']
@@ -408,6 +445,15 @@ class GMapObjectNavAgent(Seq2SeqAgent):
                 og_loss += self.criterion(obj_logits, obj_targets)
                 # print(F.cross_entropy(obj_logits, obj_targets, reduction='none'))
                 # print(t, 'og_loss', og_loss.item(), self.criterion(obj_logits, obj_targets).item())
+
+                if self.cvae_pre_ns and (self.now_iter % 2000) < 200:
+                    ns_pano_fts = torch.tensor([gmap.get_node_state_fts(vp) for gmap, vp in zip(gmaps, a1_nav_vpids)], dtype=torch.float32).cuda()
+                    ns_pano_fts_label = self.freeze_encoder(ns_pano_fts)
+
+                    ended_mask = ~torch.tensor(ended, dtype=torch.bool)
+                    KLD1 = -0.5 * torch.sum(1 + log_var1 - mu1.pow(2) - log_var1.exp())
+                    cvae_loss = self.cvae_criterion(pred_action_pano_fts[ended_mask], ns_pano_fts_label[ended_mask]) + 3 * KLD1
+                    self.cvae_loss += cvae_loss
                                                    
             # Determinate the next navigation viewpoint
             if self.feedback == 'teacher':
@@ -491,5 +537,8 @@ class GMapObjectNavAgent(Seq2SeqAgent):
             self.loss += og_loss
             self.logs['IL_loss'].append(ml_loss.item())
             self.logs['OG_loss'].append(og_loss.item())
+
+            if self.cvae_pre_ns and (self.now_iter % 2000) < 200:
+                self.logs['CVAE_loss'].append(cvae_loss.item())
 
         return traj

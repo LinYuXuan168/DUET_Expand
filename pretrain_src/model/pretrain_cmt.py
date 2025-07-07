@@ -57,6 +57,13 @@ class GlocalTextPathCMTPreTraining(BertPreTrainedModel):
                 self.sap_fuse_linear = ClsPrediction(self.config.hidden_size, input_size=self.config.hidden_size*2)
             else:
                 self.sap_fuse_linear = None
+        if 'lpr' in config.pretrain_tasks:
+            self.global_lpr_head = ClsPrediction(self.config.hidden_size)
+            self.local_lpr_head = ClsPrediction(self.config.hidden_size)
+            if config.glocal_fuse:
+                self.lpr_fuse_linear = ClsPrediction(self.config.hidden_size, input_size=self.config.hidden_size*2)
+            else:
+                self.lpr_fuse_linear = None
         if 'og' in config.pretrain_tasks:
             self.og_head = ClsPrediction(self.config.hidden_size)
 
@@ -101,6 +108,17 @@ class GlocalTextPathCMTPreTraining(BertPreTrainedModel):
                 batch['gmap_pair_dists'], batch['gmap_vpids'], batch['vp_pos_fts'],
                 batch['gmap_visited_masks'],
                 batch['global_act_labels'], batch['local_act_labels'], compute_loss
+            )
+        elif task.startswith('lpr'):
+            return self.forward_lpr(
+                batch['txt_ids'], batch['txt_lens'], batch['traj_view_img_fts'], 
+                batch['traj_obj_img_fts'], batch['traj_loc_fts'], batch['traj_nav_types'], 
+                batch['traj_step_lens'], batch['traj_vp_view_lens'], batch['traj_vp_obj_lens'], 
+                batch['traj_vpids'], batch['traj_cand_vpids'], 
+                batch['gmap_lens'], batch['gmap_step_ids'], batch['gmap_pos_fts'], 
+                batch['gmap_pair_dists'], batch['gmap_vpids'], batch['vp_pos_fts'],
+                batch['gmap_visited_masks'],
+                batch['global_act_labels'], batch['local_act_labels'], batch['lpr_labels'], compute_loss
             )
         elif task.startswith('og'):
             return self.forward_og(
@@ -217,11 +235,12 @@ class GlocalTextPathCMTPreTraining(BertPreTrainedModel):
         batch_size = txt_ids.size(0)
 
         gmap_embeds, vp_embeds = self.bert(
-            txt_ids, txt_lens, traj_view_img_fts, traj_obj_img_fts, traj_loc_fts, traj_nav_types, 
+            txt_ids, txt_lens, traj_view_img_fts, traj_obj_img_fts, traj_loc_fts, traj_nav_types,
             traj_step_lens, traj_vp_view_lens, traj_vp_obj_lens, traj_vpids, traj_cand_vpids,
             gmap_lens, gmap_step_ids, gmap_pos_fts, gmap_pair_dists, gmap_vpids, vp_pos_fts,
         )
         
+        # 线性融合打分权值生成
         if self.sap_fuse_linear is None:
             fuse_weights = 0.5
         else:
@@ -229,6 +248,7 @@ class GlocalTextPathCMTPreTraining(BertPreTrainedModel):
                 torch.cat([gmap_embeds[:, 0], vp_embeds[:, 0]], 1)
             ))
 
+        # global_sap_head获取global各个节点的可能值
         global_logits = self.global_sap_head(gmap_embeds).squeeze(2) * fuse_weights
         global_logits.masked_fill_(gmap_visited_masks, -float('inf'))
         global_logits.masked_fill_(gen_seq_masks(gmap_lens).logical_not(), -float('inf'))
@@ -269,6 +289,73 @@ class GlocalTextPathCMTPreTraining(BertPreTrainedModel):
             return losses
         else:
             return global_logits, local_logits, fused_logits, global_act_labels, local_act_labels
+
+    def forward_lpr(
+        self, txt_ids, txt_lens, traj_view_img_fts, traj_obj_img_fts, traj_loc_fts, traj_nav_types, 
+        traj_step_lens, traj_vp_view_lens, traj_vp_obj_lens, traj_vpids, traj_cand_vpids,
+        gmap_lens, gmap_step_ids, gmap_pos_fts, gmap_pair_dists, gmap_vpids, vp_pos_fts,
+        gmap_visited_masks, global_act_labels, local_act_labels, lpr_labels,compute_loss
+    ):
+        batch_size = txt_ids.size(0)
+
+        gmap_embeds, vp_embeds = self.bert(
+            txt_ids, txt_lens, traj_view_img_fts, traj_obj_img_fts, traj_loc_fts, traj_nav_types,
+            traj_step_lens, traj_vp_view_lens, traj_vp_obj_lens, traj_vpids, traj_cand_vpids,
+            gmap_lens, gmap_step_ids, gmap_pos_fts, gmap_pair_dists, gmap_vpids, vp_pos_fts,
+        )
+        
+        # 线性融合打分权值生成
+        if self.lpr_fuse_linear is None:
+            fuse_weights = 0.5
+        else:
+            fuse_weights = torch.sigmoid(self.lpr_fuse_linear(
+                torch.cat([gmap_embeds[:, 0], vp_embeds[:, 0]], 1)
+            ))
+
+        # global_lpr_head获取global各个节点的可能值
+        global_logits = self.global_lpr_head(gmap_embeds).squeeze(2) * fuse_weights
+        # global_logits.masked_fill_(gmap_visited_masks, -float('inf'))
+        # global_logits.masked_fill_(gen_seq_masks(gmap_lens).logical_not(), -float('inf'))
+
+        local_logits = self.local_lpr_head(vp_embeds).squeeze(2) * (1 - fuse_weights)
+
+        # # sap task 计算local_logits
+        # vp_nav_masks = pad_tensors_wgrad(
+        #     [x[-1]!=1 for x in torch.split(traj_nav_types, traj_step_lens)]
+        # )[:, :local_logits.size(1)-1]
+        # vp_nav_masks = torch.cat(
+        #     [torch.zeros(len(vp_nav_masks), 1).bool().to(vp_nav_masks.device), vp_nav_masks], 1
+        # )   # add [stop]
+        # local_logits.masked_fill_(vp_nav_masks, -float('inf'))
+
+        # fusion
+        fused_logits = torch.clone(global_logits)
+        fused_logits[:, 0] += local_logits[:, 0]   # stop
+        for i in range(batch_size):
+            visited_nodes = set([vp for vp, mask in zip(gmap_vpids[i], gmap_visited_masks[i]) if mask])
+            tmp = {}
+            bw_logits = 0
+            for j, cand_vpid in enumerate(traj_cand_vpids[i][-1]):
+                if cand_vpid in visited_nodes:
+                    bw_logits += local_logits[i, j+1]
+                else:
+                    tmp[cand_vpid] = local_logits[i, j+1]
+            for j, vp in enumerate(gmap_vpids[i]):
+                if j > 0 and vp not in visited_nodes:
+                    if vp in tmp:
+                        fused_logits[i, j] += tmp[vp]
+                    else:
+                        fused_logits[i, j] += bw_logits
+
+        if compute_loss:
+            global_losses = F.cross_entropy(global_logits, lpr_labels, reduction='none')
+            local_losses = F.cross_entropy(local_logits, lpr_labels, reduction='none')
+            fused_losses = F.cross_entropy(fused_logits, lpr_labels, reduction='none')
+            # losses = global_losses + local_losses + fused_losses
+            losses = local_losses
+            return losses
+        else:
+            return global_logits, local_logits, fused_logits, lpr_labels
 
     def forward_og(
         self, txt_ids, txt_lens, traj_view_img_fts, traj_obj_img_fts, traj_loc_fts, traj_nav_types, 

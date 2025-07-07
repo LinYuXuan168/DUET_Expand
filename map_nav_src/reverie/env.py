@@ -124,6 +124,7 @@ class ReverieObjectNavBatch(object):
         self.angle_feature = get_all_point_angle_feature(self.sim, self.angle_feat_size)
         
         self.buffered_state_dict = {}
+        self.buffered_state_fts = {}
         print('%s loaded with %d instructions, using splits: %s' % (
             self.__class__.__name__, len(self.data), self.name))
 
@@ -238,6 +239,18 @@ class ReverieObjectNavBatch(object):
                     angle_feat = angle_feature(loc_heading, loc_elevation, self.angle_feat_size)
                     if (loc.viewpointId not in adj_dict or
                             distance < adj_dict[loc.viewpointId]['distance']):
+                        if long_id in self.buffered_state_fts:
+                            c_state = self.buffered_state_fts['cand_state_fts']
+                        else:
+                            c_all_view_fts = self.env.feat_db.get_image_feature(scanId, loc.viewpointId)
+                            obj_img_fts, _, _, _ = self.obj_db.get_object_feature(
+                                scanId, loc.viewpointId, 
+                                loc_heading, loc_elevation, self.angle_feat_size,
+                                max_objects=self.max_objects
+                            )
+                            if obj_img_fts.shape[0] == 0:
+                                obj_img_fts = np.zeros((1, 768))
+                            c_state = np.concatenate([c_all_view_fts.mean(axis=0), obj_img_fts.mean(axis=0)])
                         adj_dict[loc.viewpointId] = {
                             'heading': loc_heading,
                             'elevation': loc_elevation,
@@ -250,13 +263,14 @@ class ReverieObjectNavBatch(object):
                             'idx': j + 1,
                             'feature': np.concatenate((visual_feat, angle_feat), -1),
                             'position': (loc.x, loc.y, loc.z),
+                            'cand_state_fts': c_state
                         }
             candidate = list(adj_dict.values())
             self.buffered_state_dict[long_id] = [
                 {key: c[key]
                  for key in
                     ['normalized_heading', 'normalized_elevation', 'scanId', 'viewpointId',
-                     'pointId', 'idx', 'position']}
+                     'pointId', 'idx', 'position', 'cand_state_fts']}
                 for c in candidate
             ]
             return candidate
