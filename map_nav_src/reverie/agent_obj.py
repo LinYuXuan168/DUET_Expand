@@ -446,14 +446,15 @@ class GMapObjectNavAgent(Seq2SeqAgent):
                 # print(F.cross_entropy(obj_logits, obj_targets, reduction='none'))
                 # print(t, 'og_loss', og_loss.item(), self.criterion(obj_logits, obj_targets).item())
 
-                if self.cvae_pre_ns and (self.now_iter % 2000) < 200:
-                    ns_pano_fts = torch.tensor([gmap.get_node_state_fts(vp) for gmap, vp in zip(gmaps, a1_nav_vpids)], dtype=torch.float32).cuda()
-                    ns_pano_fts_label = self.freeze_encoder(ns_pano_fts)
+                if self.cvae_pre_ns:
+                    if not self.interval or (self.interval and (self.now_iter % 2000) < 200):
+                        ns_pano_fts = torch.tensor([gmap.get_node_state_fts(vp) for gmap, vp in zip(gmaps, a1_nav_vpids)], dtype=torch.float32).cuda()
+                        ns_pano_fts_label = self.freeze_encoder(ns_pano_fts)
 
-                    ended_mask = ~torch.tensor(ended, dtype=torch.bool)
-                    KLD1 = -0.5 * torch.sum(1 + log_var1 - mu1.pow(2) - log_var1.exp())
-                    cvae_loss = self.cvae_criterion(pred_action_pano_fts[ended_mask], ns_pano_fts_label[ended_mask]) + 3 * KLD1
-                    self.cvae_loss += cvae_loss
+                        ended_mask = ~torch.tensor(ended, dtype=torch.bool)
+                        KLD1 = -0.5 * torch.sum(1 + log_var1 - mu1.pow(2) - log_var1.exp())
+                        cvae_loss = self.cvae_criterion(pred_action_pano_fts[ended_mask], ns_pano_fts_label[ended_mask]) + 3 * KLD1
+                        self.cvae_loss += cvae_loss
                                                    
             # Determinate the next navigation viewpoint
             if self.feedback == 'teacher':
@@ -538,7 +539,8 @@ class GMapObjectNavAgent(Seq2SeqAgent):
             self.logs['IL_loss'].append(ml_loss.item())
             self.logs['OG_loss'].append(og_loss.item())
 
-            if self.cvae_pre_ns and (self.now_iter % 2000) < 200:
-                self.logs['CVAE_loss'].append(cvae_loss.item())
+            if self.cvae_pre_ns:
+                if not self.interval or (self.interval and (self.now_iter % 2000) < 200):
+                    self.logs['CVAE_loss'].append(cvae_loss.item())
 
         return traj

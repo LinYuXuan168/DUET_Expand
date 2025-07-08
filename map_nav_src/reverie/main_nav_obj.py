@@ -279,6 +279,7 @@ def valid(args, train_env, val_envs, rank=-1):
 def main():
     args = parse_args()
     args.cvae_pre_ns = True
+    args.interval = False
 
     if args.world_size > 1:
         rank = init_distributed(args)

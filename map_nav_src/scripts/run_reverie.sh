@@ -13,7 +13,7 @@ seed=0
 name=${train_alg}-${features}
 name=${name}-seed.${seed} #-${ngpus}gpus
 
-outdir=${DATA_ROOT}/REVERIE/exprs_map/finetune/${name}
+outdir=${DATA_ROOT}/REVERIE/exprs_map/finetune/${name}-cvae_cross_all_nodes
 
 flag="--root_dir ${DATA_ROOT}
       --dataset reverie
@@ -39,10 +39,10 @@ flag="--root_dir ${DATA_ROOT}
       --max_instr_len 200
       --max_objects 20
 
-      --batch_size 8
+      --batch_size 4
       --lr 1e-5
       --iters 200000
-      --log_every 1000
+      --log_every 2000
       --optim adamW
 
       --features ${features}

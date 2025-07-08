@@ -110,6 +110,7 @@ class Seq2SeqAgent(BaseAgent):
         self.rank = rank
 
         self.cvae_pre_ns = self.args.cvae_pre_ns
+        self.interval = self.args.interval
 
         # Models
         self._build_model()
@@ -223,9 +224,10 @@ class Seq2SeqAgent(BaseAgent):
 
             #print(self.rank, iter, self.loss)
             self.loss.backward(retain_graph=True)
-            if self.cvae_pre_ns and (self.now_iter % 2000 < 200):
-                self.cvae_loss.backward()
-                self.cvae_optimizer.step()
+            if self.cvae_pre_ns:
+                if not self.interval or (self.interval and (self.now_iter % 2000 < 200)):
+                    self.cvae_loss.backward()
+                    self.cvae_optimizer.step()
 
             torch.nn.utils.clip_grad_norm_(self.vln_bert.parameters(), 40.)
 
