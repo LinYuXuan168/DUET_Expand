@@ -17,6 +17,22 @@ def parse_args():
     parser.add_argument('--expl_max_ratio', type=float, default=0.6)
     parser.add_argument('--loss_nav_3', action='store_true', default=False)
 
+    # Multi-step world model
+    parser.add_argument('--use_world_model', action='store_true', default=False)
+    parser.add_argument('--vae_ckpt_file', type=str, default=None)
+    parser.add_argument(
+        '--pred_horizon', type=int, default=3,
+        help='number of future 768-dimensional states to predict'
+    )
+    parser.add_argument(
+        '--multistep_loss_gamma', type=float, default=0.8,
+        help='discount factor for multi-step state prediction loss'
+    )
+    parser.add_argument(
+        '--world_model_beta', type=float, default=3.0,
+        help='KL weight for the CVAE world model'
+    )
+
     # distributional training (single-node, multiple-gpus)
     parser.add_argument('--world_size', type=int, default=1, help='number of gpus')
     parser.add_argument('--local_rank', type=int, default=-1)
@@ -105,6 +121,22 @@ def parse_args():
 
     args, _ = parser.parse_known_args()
 
+    if args.pred_horizon < 1:
+        parser.error('--pred_horizon must be >= 1')
+    if not 0.0 <= args.multistep_loss_gamma <= 1.0:
+        parser.error('--multistep_loss_gamma must be in [0, 1]')
+    if args.world_model_beta < 0:
+        parser.error('--world_model_beta must be >= 0')
+    if args.use_world_model and not args.vae_ckpt_file:
+        parser.error('--vae_ckpt_file is required with --use_world_model')
+    if args.use_world_model and (
+        args.image_feat_size != 768 or args.obj_feat_size != 768
+    ):
+        parser.error(
+            '--use_world_model currently requires --image_feat_size 768 '
+            'and --obj_feat_size 768'
+        )
+
     args = postprocess_args(args)
 
     return args
@@ -140,4 +172,3 @@ def postprocess_args(args):
     os.makedirs(args.pred_dir, exist_ok=True)
 
     return args
-

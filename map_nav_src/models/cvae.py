@@ -159,17 +159,21 @@ class AutoEncoderModel(nn.Module):
         return self.fc_mu(x).unsqueeze(1)
 
 def extract_encoder_weights(pretrained_path):
-    pretrained_dict = torch.load(pretrained_path, map_location="cuda:0")
-    
-    encoder_dict = {k.replace("encoder.", ""): v 
-                    for k, v in pretrained_dict.items() 
-                    if k.startswith("encoder.")}
-    
-    fc_mu_dict = {k.replace("fc_mu.", ""): v 
-                 for k, v in pretrained_dict.items()
-                 if k.startswith("fc_mu.")}
-    
-    encoder_dict.update(fc_mu_dict)
+    pretrained_dict = torch.load(pretrained_path, map_location="cpu")
+    if "state_dict" in pretrained_dict:
+        pretrained_dict = pretrained_dict["state_dict"]
+
+    encoder_dict = {}
+    for key, value in pretrained_dict.items():
+        if key.startswith("module."):
+            key = key[len("module."):]
+        if key.startswith("encoder.") or key.startswith("fc_mu."):
+            encoder_dict[key] = value
+
+    if not encoder_dict:
+        raise RuntimeError(
+            "No encoder.* or fc_mu.* weights were found in %s" % pretrained_path
+        )
     return encoder_dict
 
 class MultiLayerCrossAttention(nn.Module):
@@ -226,12 +230,15 @@ class MultiLayerCrossAttention(nn.Module):
         return self.final_norm(query)
 
 class ConditionalVAE(nn.Module):
-    def __init__(self, num_cross_attn_layers=3):
+    def __init__(self, pred_horizon=3, num_cross_attn_layers=3):
         super().__init__()
+        if pred_horizon < 1:
+            raise ValueError('pred_horizon must be >= 1')
         # self.auto_encoder = auto_encoder if auto_encoder is not None else AutoEncoderModel(in_channels=1, latent_dim=256)
         # # self.auto_encoder.eval()
 
         self.num_hidden = 768
+        self.pred_horizon = pred_horizon
 
         self.encoder_base = nn.Sequential(
             nn.Linear(768, self.num_hidden),
@@ -266,7 +273,7 @@ class ConditionalVAE(nn.Module):
             nn.LayerNorm(self.num_hidden),
             nn.ReLU(),
             nn.Linear(self.num_hidden, self.num_hidden),
-            nn.Linear(self.num_hidden, self.num_hidden)
+            nn.Linear(self.num_hidden, self.pred_horizon * self.num_hidden)
         )
 
         # Add mu and log_var layers for reparameterization
@@ -274,6 +281,8 @@ class ConditionalVAE(nn.Module):
         self.log_var = nn.Linear(self.num_hidden, self.num_hidden)
 
     def reparameterize(self, mu, log_var):
+        if not self.training:
+            return mu
         # Compute the standard deviation from the log variance
         std = torch.exp(0.5 * log_var)
         # Generate random noise using the same shape as std
@@ -306,6 +315,9 @@ class ConditionalVAE(nn.Module):
         # 使用新变量存储最终输出
         decoder_input = self.condition_on_label(z, condition_fts)
         decoded = self.decoder(decoder_input)
+        decoded = decoded.reshape(
+            x.size(0), self.pred_horizon, self.num_hidden
+        )
         
         return decoded, mu, log_var
 
@@ -329,4 +341,3 @@ class ConditionalVAE(nn.Module):
 # optimizer.zero_grad()
 # loss.backward()
 # optimizer.step()
-

@@ -1,3 +1,5 @@
+#!/usr/bin/env bash
+
 DATA_ROOT=../datasets
 
 train_alg=dagger
@@ -13,7 +15,7 @@ seed=0
 name=${train_alg}-${features}
 name=${name}-seed.${seed} #-${ngpus}gpus
 
-outdir=${DATA_ROOT}/REVERIE/exprs_map/finetune/${name}-cvae_cross_all_nodes
+outdir=${DATA_ROOT}/REVERIE/exprs_map/finetune/${name}
 
 flag="--root_dir ${DATA_ROOT}
       --dataset reverie

@@ -34,14 +34,19 @@ class GMapObjectNavAgent(Seq2SeqAgent):
         self.scanvp_cands = {}
 
         if self.cvae_pre_ns:
-            encoder_weights = extract_encoder_weights('/home/tl/VLN-DUET/datasets/REVERIE/pretrain_cvae/vae_latent_768.pth')
+            if not os.path.isfile(self.args.vae_ckpt_file):
+                raise FileNotFoundError(
+                    "VAE checkpoint does not exist: %s" % self.args.vae_ckpt_file
+                )
+            encoder_weights = extract_encoder_weights(self.args.vae_ckpt_file)
             self.freeze_encoder = AutoEncoderModel(in_channels=1, latent_dim=768).cuda()
-            self.freeze_encoder.load_state_dict(encoder_weights, strict=False)
+            self.freeze_encoder.load_state_dict(encoder_weights, strict=True)
             self.freeze_encoder.eval()
-            # for param in self.freeze_encoder.parameters():
-            #     param.requires_grad_(False)
+            for param in self.freeze_encoder.parameters():
+                param.requires_grad_(False)
 
-            self.cvae = ConditionalVAE().cuda()
+            self.cvae = ConditionalVAE(pred_horizon=self.args.pred_horizon).cuda()
+            self.future_state_cache = {}
 
     def _language_variable(self, obs):
         seq_lengths = [len(ob['instr_encoding']) for ob in obs]
@@ -299,6 +304,67 @@ class GMapObjectNavAgent(Seq2SeqAgent):
                 self.scanvp_cands[scanvp].setdefault(cand['viewpointId'], {})
                 self.scanvp_cands[scanvp][cand['viewpointId']] = cand['pointId']
 
+    def _encode_future_state(self, scan, viewpoint):
+        cache_key = (scan, viewpoint)
+        if cache_key in self.future_state_cache:
+            return self.future_state_cache[cache_key].to(self.device)
+
+        view_fts = self.env.env.feat_db.get_image_feature(scan, viewpoint).mean(axis=0)
+        obj_fts, _ = self.env.obj_db.load_feature(
+            scan, viewpoint, max_objects=self.args.max_objects
+        )
+        if len(obj_fts) == 0:
+            obj_fts = np.zeros((1, self.args.obj_feat_size), dtype=np.float32)
+
+        state_fts = np.concatenate([view_fts, obj_fts.mean(axis=0)], axis=0)
+        state_fts = torch.from_numpy(state_fts).float().to(self.device)
+        with torch.no_grad():
+            encoded = self.freeze_encoder(state_fts.unsqueeze(0)).reshape(-1)
+
+        self.future_state_cache[cache_key] = encoded.detach().cpu()
+        return encoded
+
+    def _future_state_targets(self, obs, pre_action_vpids, ended):
+        batch_targets, batch_masks = [], []
+        horizon = self.args.pred_horizon
+        latent_dim = self.freeze_encoder.latent_dim
+
+        for i, ob in enumerate(obs):
+            future_vpids = []
+            pre_action_vpid = pre_action_vpids[i]
+            if not ended[i] and pre_action_vpid is not None:
+                goal_vpid = ob['gt_path'][-1]
+                try:
+                    future_vpids = self.env.shortest_paths[
+                        ob['scan']
+                    ][pre_action_vpid][goal_vpid][:horizon]
+                except KeyError as exc:
+                    raise RuntimeError(
+                        "No path from preselected viewpoint %s to goal %s in scan %s" % (
+                            pre_action_vpid, goal_vpid, ob['scan']
+                        )
+                    ) from exc
+
+            step_targets, step_masks = [], []
+            for k in range(horizon):
+                if k < len(future_vpids):
+                    step_targets.append(
+                        self._encode_future_state(ob['scan'], future_vpids[k])
+                    )
+                    step_masks.append(1.0)
+                else:
+                    step_targets.append(
+                        torch.zeros(latent_dim, dtype=torch.float32, device=self.device)
+                    )
+                    step_masks.append(0.0)
+
+            batch_targets.append(torch.stack(step_targets, dim=0))
+            batch_masks.append(
+                torch.tensor(step_masks, dtype=torch.float32, device=self.device)
+            )
+
+        return torch.stack(batch_targets, dim=0), torch.stack(batch_masks, dim=0)
+
     # @profile
     def rollout(self, train_ml=None, train_rl=False, reset=True):
         if reset:  # Reset env
@@ -382,12 +448,18 @@ class GMapObjectNavAgent(Seq2SeqAgent):
 
                 # predict next state pano features
                 a1_gmap_embeds = torch.stack([gmap_embed[i] for gmap_embed, i in zip(a1_nav_out['gmap_embeds'], a_t)])
-                part_view_fts = []
-                # for ob, i in zip(obs, a_t)
-                part_view_fts = torch.tensor([gmap.get_node_img_fts(vp) for gmap, vp in zip(gmaps, a1_nav_vpids)], dtype=torch.float32).cuda()
-                pred_action_pano_fts, mu1, log_var1 = self.cvae(part_view_fts, nav_inputs['txt_embeds'], nav_inputs['txt_masks'], a1_gmap_embeds)
+                part_view_fts = torch.from_numpy(np.stack([
+                    gmap.get_node_img_fts(vp)
+                    for gmap, vp in zip(gmaps, a1_nav_vpids)
+                ])).float().to(self.device)
+                pred_future_state_fts, mu1, log_var1 = self.cvae(
+                    part_view_fts,
+                    nav_inputs['txt_embeds'],
+                    nav_inputs['txt_masks'],
+                    a1_gmap_embeds,
+                )
 
-                a1_pano_fts = pred_action_pano_fts.clone().detach()
+                a1_pano_fts = pred_future_state_fts[:, :1, :].detach()
                 nav_inputs['pred_action_pano_fts'] = a1_pano_fts
                 nav_inputs.update(a1_nav_out)
 
@@ -448,13 +520,51 @@ class GMapObjectNavAgent(Seq2SeqAgent):
 
                 if self.cvae_pre_ns:
                     if not self.interval or (self.interval and (self.now_iter % 2000) < 200):
-                        ns_pano_fts = torch.tensor([gmap.get_node_state_fts(vp) for gmap, vp in zip(gmaps, a1_nav_vpids)], dtype=torch.float32).cuda()
-                        ns_pano_fts_label = self.freeze_encoder(ns_pano_fts)
+                        future_targets, future_masks = self._future_state_targets(
+                            obs, a1_nav_vpids, ended
+                        )
+                        step_mse = F.mse_loss(
+                            pred_future_state_fts,
+                            future_targets,
+                            reduction='none',
+                        ).mean(dim=-1)
+                        discounts = torch.pow(
+                            torch.full(
+                                (self.args.pred_horizon,),
+                                self.args.multistep_loss_gamma,
+                                dtype=torch.float32,
+                                device=self.device,
+                            ),
+                            torch.arange(
+                                self.args.pred_horizon,
+                                dtype=torch.float32,
+                                device=self.device,
+                            ),
+                        )
+                        weighted_masks = future_masks * discounts.unsqueeze(0)
+                        self.world_recon_numerator += (
+                            step_mse * weighted_masks
+                        ).sum()
+                        self.world_recon_denominator += weighted_masks.sum()
 
-                        ended_mask = ~torch.tensor(ended, dtype=torch.bool)
-                        KLD1 = -0.5 * torch.sum(1 + log_var1 - mu1.pow(2) - log_var1.exp())
-                        cvae_loss = self.cvae_criterion(pred_action_pano_fts[ended_mask], ns_pano_fts_label[ended_mask]) + 3 * KLD1
-                        self.cvae_loss += cvae_loss
+                        kl_per_sample = -0.5 * (
+                            1 + log_var1 - mu1.pow(2) - log_var1.exp()
+                        ).mean(dim=(1, 2))
+                        valid_samples = future_masks.any(dim=1).float()
+                        self.world_kl_numerator += (
+                            kl_per_sample * valid_samples
+                        ).sum()
+                        self.world_kl_denominator += valid_samples.sum()
+
+                        for k in range(self.args.pred_horizon):
+                            k_mask = future_masks[:, k]
+                            if k_mask.sum().item() > 0:
+                                k_loss = (
+                                    step_mse[:, k] * k_mask
+                                ).sum() / k_mask.sum()
+                                self.logs['world_model_mse_k%d' % (k + 1)].append(
+                                    k_loss.detach().item()
+                                )
                                                    
             # Determinate the next navigation viewpoint
             if self.feedback == 'teacher':
@@ -538,9 +648,5 @@ class GMapObjectNavAgent(Seq2SeqAgent):
             self.loss += og_loss
             self.logs['IL_loss'].append(ml_loss.item())
             self.logs['OG_loss'].append(og_loss.item())
-
-            if self.cvae_pre_ns:
-                if not self.interval or (self.interval and (self.now_iter % 2000) < 200):
-                    self.logs['CVAE_loss'].append(cvae_loss.item())
 
         return traj

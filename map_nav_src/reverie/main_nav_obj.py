@@ -183,9 +183,37 @@ def train(args, train_env, val_envs, aug_env=None, rank=-1):
             writer.add_scalar("loss/IL_loss", IL_loss, idx)
             writer.add_scalar("total_actions", total, idx)
             writer.add_scalar("max_length", length, idx)
+            world_model_log = ''
+            if args.use_world_model:
+                world_model_loss = sum(listner.logs['world_model_loss']) / max(
+                    len(listner.logs['world_model_loss']), 1
+                )
+                world_model_recon = sum(listner.logs['world_model_recon']) / max(
+                    len(listner.logs['world_model_recon']), 1
+                )
+                world_model_kl = sum(listner.logs['world_model_kl']) / max(
+                    len(listner.logs['world_model_kl']), 1
+                )
+                writer.add_scalar('loss/world_model', world_model_loss, idx)
+                writer.add_scalar('loss/world_model_recon', world_model_recon, idx)
+                writer.add_scalar('loss/world_model_kl', world_model_kl, idx)
+                for k in range(args.pred_horizon):
+                    log_key = 'world_model_mse_k%d' % (k + 1)
+                    horizon_loss = sum(listner.logs[log_key]) / max(
+                        len(listner.logs[log_key]), 1
+                    )
+                    writer.add_scalar('loss/' + log_key, horizon_loss, idx)
+                world_model_log = (
+                    ', world_model_loss %.4f, world_model_recon %.4f, '
+                    'world_model_kl %.4f' % (
+                        world_model_loss, world_model_recon, world_model_kl
+                    )
+                )
             write_to_record_file(
-                "\ntotal_actions %d, max_length %d, entropy %.4f, IL_loss %.4f, OG_loss %.4f, policy_loss %.4f, critic_loss %.4f" % (
-                    total, length, entropy, IL_loss, OG_loss, policy_loss, critic_loss),
+                "\ntotal_actions %d, max_length %d, entropy %.4f, IL_loss %.4f, OG_loss %.4f, policy_loss %.4f, critic_loss %.4f%s" % (
+                    total, length, entropy, IL_loss, OG_loss, policy_loss,
+                    critic_loss, world_model_log
+                ),
                 record_file
             )
 
@@ -278,7 +306,7 @@ def valid(args, train_env, val_envs, rank=-1):
 
 def main():
     args = parse_args()
-    args.cvae_pre_ns = True
+    args.cvae_pre_ns = args.use_world_model
     args.interval = False
 
     if args.world_size > 1:

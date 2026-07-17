@@ -118,6 +118,12 @@ class Seq2SeqAgent(BaseAgent):
         if self.args.world_size > 1:
             self.vln_bert = DDP(self.vln_bert, device_ids=[self.rank], find_unused_parameters=True)
             self.critic = DDP(self.critic, device_ids=[self.rank], find_unused_parameters=True)
+            if self.cvae_pre_ns:
+                self.cvae = DDP(
+                    self.cvae,
+                    device_ids=[self.rank],
+                    find_unused_parameters=True,
+                )
 
         self.device = torch.device('cuda:%d'%self.rank) 
         if self.cvae_pre_ns:
@@ -148,7 +154,6 @@ class Seq2SeqAgent(BaseAgent):
         if self.cvae_pre_ns:
             self.cvae_optimizer = optimizer(self.cvae.parameters(), lr=self.args.lr)
             self.optimizers = (self.vln_bert_optimizer, self.critic_optimizer, self.cvae_optimizer)
-            self.cvae_criterion = nn.MSELoss()
         else:
             self.optimizers = (self.vln_bert_optimizer, self.critic_optimizer)
 
@@ -180,6 +185,23 @@ class Seq2SeqAgent(BaseAgent):
         else:
             super().test(iters=iters)
 
+    def _reset_world_model_loss(self):
+        self.world_recon_numerator = 0.0
+        self.world_recon_denominator = 0.0
+        self.world_kl_numerator = 0.0
+        self.world_kl_denominator = 0.0
+
+    def _finalize_world_model_loss(self):
+        if not torch.is_tensor(self.world_recon_numerator):
+            return None
+
+        recon_denominator = self.world_recon_denominator.clamp_min(1.0)
+        kl_denominator = self.world_kl_denominator.clamp_min(1.0)
+        recon_loss = self.world_recon_numerator / recon_denominator
+        kl_loss = self.world_kl_numerator / kl_denominator
+        world_model_loss = recon_loss + self.args.world_model_beta * kl_loss
+        return world_model_loss, recon_loss, kl_loss
+
     def train(self, n_iters, feedback='teacher', **kwargs):
         ''' Train for a given number of iterations '''
         self.feedback = feedback
@@ -188,7 +210,6 @@ class Seq2SeqAgent(BaseAgent):
         self.critic.train()
         if self.cvae_pre_ns:
             self.cvae.train()
-            self.cvae_losses = []
 
         self.losses = []
         for iter in range(1, n_iters + 1):
@@ -196,9 +217,11 @@ class Seq2SeqAgent(BaseAgent):
 
             self.vln_bert_optimizer.zero_grad()
             self.critic_optimizer.zero_grad()
+            if self.cvae_pre_ns:
+                self.cvae_optimizer.zero_grad()
 
             self.loss = 0
-            self.cvae_loss = 0
+            self._reset_world_model_loss()
 
             if self.args.train_alg == 'imitation':
                 self.feedback = 'teacher'
@@ -222,17 +245,34 @@ class Seq2SeqAgent(BaseAgent):
                 self.feedback = 'sample'
                 self.rollout(train_ml=None, train_rl=True, **kwargs)
 
-            #print(self.rank, iter, self.loss)
-            self.loss.backward(retain_graph=True)
+            total_loss = self.loss
+            world_model_loss = None
             if self.cvae_pre_ns:
                 if not self.interval or (self.interval and (self.now_iter % 2000 < 200)):
-                    self.cvae_loss.backward()
-                    self.cvae_optimizer.step()
+                    world_model_result = self._finalize_world_model_loss()
+                    if world_model_result is not None:
+                        world_model_loss, recon_loss, kl_loss = world_model_result
+                        total_loss = total_loss + world_model_loss
+                        self.logs['world_model_loss'].append(
+                            world_model_loss.detach().item()
+                        )
+                        self.logs['world_model_recon'].append(
+                            recon_loss.detach().item()
+                        )
+                        self.logs['world_model_kl'].append(
+                            kl_loss.detach().item()
+                        )
+
+            total_loss.backward()
 
             torch.nn.utils.clip_grad_norm_(self.vln_bert.parameters(), 40.)
+            if world_model_loss is not None:
+                torch.nn.utils.clip_grad_norm_(self.cvae.parameters(), 40.)
 
             self.vln_bert_optimizer.step()
             self.critic_optimizer.step()
+            if world_model_loss is not None:
+                self.cvae_optimizer.step()
             
             if self.args.aug is None:
                 print_progress(iter, n_iters+1, prefix='Progress:', suffix='Complete', bar_length=50)
@@ -248,6 +288,8 @@ class Seq2SeqAgent(BaseAgent):
                 'state_dict': model.state_dict(),
                 'optimizer': optimizer.state_dict(),
             }
+            if name == 'cvae':
+                states[name]['pred_horizon'] = self.args.pred_horizon
         all_tuple = [("vln_bert", self.vln_bert, self.vln_bert_optimizer),
                      ("critic", self.critic, self.critic_optimizer)]
         if self.cvae_pre_ns:
@@ -258,32 +300,121 @@ class Seq2SeqAgent(BaseAgent):
 
     def load(self, path):
         ''' Loads parameters (but not training state) '''
-        states = torch.load(path)
+        states = torch.load(path, map_location=self.device)
+
+        def align_module_prefix(state_dict, model_keys):
+            model_uses_module = any(k.startswith('module.') for k in model_keys)
+            state_uses_module = any(k.startswith('module.') for k in state_dict)
+            if model_uses_module == state_uses_module:
+                return state_dict
+            if model_uses_module:
+                return {'module.' + k: v for k, v in state_dict.items()}
+            return {
+                k[len('module.'):] if k.startswith('module.') else k: v
+                for k, v in state_dict.items()
+            }
+
+        def migrate_cvae_horizon(state_dict, checkpoint_state, model_keys):
+            prefix = 'module.' if any(
+                k.startswith('module.') for k in model_keys
+            ) else ''
+            weight_key = prefix + 'decoder.7.weight'
+            bias_key = prefix + 'decoder.7.bias'
+            if weight_key not in state_dict or bias_key not in state_dict:
+                raise RuntimeError(
+                    'CVAE checkpoint is missing its final decoder parameters'
+                )
+
+            output_rows = state_dict[weight_key].shape[0]
+            if output_rows % 768 != 0:
+                raise RuntimeError(
+                    'Cannot infer CVAE horizon from output dimension %d' % output_rows
+                )
+            inferred_horizon = output_rows // 768
+            checkpoint_horizon = checkpoint_state.get(
+                'pred_horizon', inferred_horizon
+            )
+            if checkpoint_horizon != inferred_horizon:
+                raise RuntimeError(
+                    'CVAE checkpoint metadata says horizon %d but its output layer '
+                    'has horizon %d' % (checkpoint_horizon, inferred_horizon)
+                )
+
+            target_horizon = self.args.pred_horizon
+            if checkpoint_horizon == target_horizon:
+                return state_dict, False
+            if checkpoint_horizon != 1:
+                raise RuntimeError(
+                    'Cannot load CVAE horizon %d into horizon %d; only legacy '
+                    'single-step checkpoints can be expanded' % (
+                        checkpoint_horizon, target_horizon
+                    )
+                )
+
+            state_dict = dict(state_dict)
+            state_dict[weight_key] = state_dict[weight_key].repeat(
+                target_horizon, 1
+            )
+            state_dict[bias_key] = state_dict[bias_key].repeat(target_horizon)
+            print(
+                'Expanded legacy single-step CVAE output layer to horizon %d' %
+                target_horizon
+            )
+            return state_dict, True
 
         def recover_state(name, model, optimizer):
+            if name not in states:
+                raise RuntimeError(
+                    "Checkpoint %s does not contain model '%s'" % (path, name)
+                )
             state = model.state_dict()
             model_keys = set(state.keys())
-            load_keys = set(states[name]['state_dict'].keys())
-            state_dict = states[name]['state_dict']
+            state_dict = align_module_prefix(
+                states[name]['state_dict'], model_keys
+            )
+            migrated_horizon = False
+            if name == 'cvae':
+                state_dict, migrated_horizon = migrate_cvae_horizon(
+                    state_dict, states[name], model_keys
+                )
+
+            load_keys = set(state_dict.keys())
             if model_keys != load_keys:
                 print("NOTICE: DIFFERENT KEYS IN THE LISTEREN")
-                if not list(model_keys)[0].startswith('module.') and list(load_keys)[0].startswith('module.'):
-                    state_dict = {k.replace('module.', ''): v for k, v in state_dict.items()}
-                if list(model_keys)[0].startswith('module.') and (not list(load_keys)[0].startswith('module.')):
-                    state_dict = {'module.'+k: v for k, v in state_dict.items()}
-                same_state_dict = {}
-                extra_keys = []
-                for k, v in state_dict.items():
-                    if k in model_keys:
-                        same_state_dict[k] = v
-                    else:
-                        extra_keys.append(k)
-                state_dict = same_state_dict
+            same_state_dict = {}
+            extra_keys = []
+            shape_mismatches = []
+            for k, v in state_dict.items():
+                if k not in model_keys:
+                    extra_keys.append(k)
+                elif state[k].shape != v.shape:
+                    shape_mismatches.append(
+                        '%s: checkpoint %s, model %s' % (
+                            k, tuple(v.shape), tuple(state[k].shape)
+                        )
+                    )
+                else:
+                    same_state_dict[k] = v
+            if shape_mismatches:
+                raise RuntimeError(
+                    'Shape mismatch while loading %s:\n%s' % (
+                        name, '\n'.join(shape_mismatches)
+                    )
+                )
+            if extra_keys:
                 print('Extra keys in state_dict: %s' % (', '.join(extra_keys)))
-            state.update(state_dict)
+            missing_keys = sorted(model_keys - set(same_state_dict.keys()))
+            if missing_keys:
+                print('Missing keys in state_dict: %s' % (', '.join(missing_keys)))
+            state.update(same_state_dict)
             model.load_state_dict(state)
             if self.args.resume_optimizer:
-                optimizer.load_state_dict(states[name]['optimizer'])
+                if migrated_horizon:
+                    print(
+                        'Skipping CVAE optimizer restore after horizon migration'
+                    )
+                else:
+                    optimizer.load_state_dict(states[name]['optimizer'])
         all_tuple = [("vln_bert", self.vln_bert, self.vln_bert_optimizer),
                      ("critic", self.critic, self.critic_optimizer)]
         
@@ -293,5 +424,3 @@ class Seq2SeqAgent(BaseAgent):
         for param in all_tuple:
             recover_state(*param)
         return states['vln_bert']['epoch'] - 1
-
-
