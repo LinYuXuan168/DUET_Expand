@@ -184,7 +184,7 @@ def train(args, train_env, val_envs, aug_env=None, rank=-1):
             writer.add_scalar("total_actions", total, idx)
             writer.add_scalar("max_length", length, idx)
             world_model_log = ''
-            if args.use_world_model:
+            if args.use_world_model or args.use_spm_dest_room:
                 world_model_loss = sum(listner.logs['world_model_loss']) / max(
                     len(listner.logs['world_model_loss']), 1
                 )
@@ -306,7 +306,6 @@ def valid(args, train_env, val_envs, rank=-1):
 
 def main():
     args = parse_args()
-    args.cvae_pre_ns = args.use_world_model
     args.interval = False
 
     if args.world_size > 1:

@@ -109,8 +109,15 @@ class Seq2SeqAgent(BaseAgent):
         self.default_gpu = is_default_gpu(self.args)
         self.rank = rank
 
-        self.cvae_pre_ns = self.args.cvae_pre_ns
-        self.interval = self.args.interval
+        self.use_world_model = getattr(self.args, 'use_world_model', False)
+        self.use_spm_dest_room = getattr(
+            self.args, 'use_spm_dest_room', False
+        )
+        self.use_aux_world_model = \
+            self.use_world_model or self.use_spm_dest_room
+        # Kept as a compatibility alias for the legacy REVERIE rollout.
+        self.cvae_pre_ns = self.use_world_model
+        self.interval = getattr(self.args, 'interval', False)
 
         # Models
         self._build_model()
@@ -118,16 +125,24 @@ class Seq2SeqAgent(BaseAgent):
         if self.args.world_size > 1:
             self.vln_bert = DDP(self.vln_bert, device_ids=[self.rank], find_unused_parameters=True)
             self.critic = DDP(self.critic, device_ids=[self.rank], find_unused_parameters=True)
-            if self.cvae_pre_ns:
+            if self.use_world_model:
                 self.cvae = DDP(
                     self.cvae,
                     device_ids=[self.rank],
                     find_unused_parameters=True,
                 )
+            elif self.use_spm_dest_room:
+                self.spm_cvae = DDP(
+                    self.spm_cvae,
+                    device_ids=[self.rank],
+                    find_unused_parameters=True,
+                )
 
         self.device = torch.device('cuda:%d'%self.rank) 
-        if self.cvae_pre_ns:
-            self.models = (self.vln_bert, self.critic, self.cvae)
+        if self.use_aux_world_model:
+            self.models = (
+                self.vln_bert, self.critic, self._get_aux_world_model()
+            )
         else:
             self.models = (self.vln_bert, self.critic)
 
@@ -151,9 +166,20 @@ class Seq2SeqAgent(BaseAgent):
         self.vln_bert_optimizer = optimizer(self.vln_bert.parameters(), lr=self.args.lr)
         self.critic_optimizer = optimizer(self.critic.parameters(), lr=self.args.lr)
         
-        if self.cvae_pre_ns:
-            self.cvae_optimizer = optimizer(self.cvae.parameters(), lr=self.args.lr)
-            self.optimizers = (self.vln_bert_optimizer, self.critic_optimizer, self.cvae_optimizer)
+        if self.use_aux_world_model:
+            aux_model = self._get_aux_world_model()
+            self.aux_world_model_optimizer = optimizer(
+                aux_model.parameters(), lr=self.args.lr
+            )
+            if self.use_spm_dest_room:
+                self.spm_cvae_optimizer = self.aux_world_model_optimizer
+            else:
+                self.cvae_optimizer = self.aux_world_model_optimizer
+            self.optimizers = (
+                self.vln_bert_optimizer,
+                self.critic_optimizer,
+                self.aux_world_model_optimizer,
+            )
         else:
             self.optimizers = (self.vln_bert_optimizer, self.critic_optimizer)
 
@@ -167,19 +193,26 @@ class Seq2SeqAgent(BaseAgent):
     def _build_model(self):
         raise NotImplementedError('child class should implement _build_model: self.vln_bert & self.critic')
 
+    def _get_aux_world_model(self):
+        if self.use_spm_dest_room:
+            return self.spm_cvae
+        if self.use_world_model:
+            return self.cvae
+        return None
+
     def test(self, use_dropout=False, feedback='argmax', allow_cheat=False, iters=None, viz=False):
         ''' Evaluate once on each instruction in the current environment '''
         self.feedback = feedback
         if use_dropout:
             self.vln_bert.train()
             self.critic.train()
-            if self.cvae_pre_ns:
-                self.cvae.train()
+            if self.use_aux_world_model:
+                self._get_aux_world_model().train()
         else:
             self.vln_bert.eval()
             self.critic.eval()
-            if self.cvae_pre_ns:
-                self.cvae.eval()
+            if self.use_aux_world_model:
+                self._get_aux_world_model().eval()
         if viz:
             super().test_viz(iters=iters)
         else:
@@ -208,8 +241,8 @@ class Seq2SeqAgent(BaseAgent):
 
         self.vln_bert.train()
         self.critic.train()
-        if self.cvae_pre_ns:
-            self.cvae.train()
+        if self.use_aux_world_model:
+            self._get_aux_world_model().train()
 
         self.losses = []
         for iter in range(1, n_iters + 1):
@@ -217,8 +250,8 @@ class Seq2SeqAgent(BaseAgent):
 
             self.vln_bert_optimizer.zero_grad()
             self.critic_optimizer.zero_grad()
-            if self.cvae_pre_ns:
-                self.cvae_optimizer.zero_grad()
+            if self.use_aux_world_model:
+                self.aux_world_model_optimizer.zero_grad()
 
             self.loss = 0
             self._reset_world_model_loss()
@@ -247,7 +280,7 @@ class Seq2SeqAgent(BaseAgent):
 
             total_loss = self.loss
             world_model_loss = None
-            if self.cvae_pre_ns:
+            if self.use_aux_world_model:
                 if not self.interval or (self.interval and (self.now_iter % 2000 < 200)):
                     world_model_result = self._finalize_world_model_loss()
                     if world_model_result is not None:
@@ -267,12 +300,14 @@ class Seq2SeqAgent(BaseAgent):
 
             torch.nn.utils.clip_grad_norm_(self.vln_bert.parameters(), 40.)
             if world_model_loss is not None:
-                torch.nn.utils.clip_grad_norm_(self.cvae.parameters(), 40.)
+                torch.nn.utils.clip_grad_norm_(
+                    self._get_aux_world_model().parameters(), 40.
+                )
 
             self.vln_bert_optimizer.step()
             self.critic_optimizer.step()
             if world_model_loss is not None:
-                self.cvae_optimizer.step()
+                self.aux_world_model_optimizer.step()
             
             if self.args.aug is None:
                 print_progress(iter, n_iters+1, prefix='Progress:', suffix='Complete', bar_length=50)
@@ -292,8 +327,12 @@ class Seq2SeqAgent(BaseAgent):
                 states[name]['pred_horizon'] = self.args.pred_horizon
         all_tuple = [("vln_bert", self.vln_bert, self.vln_bert_optimizer),
                      ("critic", self.critic, self.critic_optimizer)]
-        if self.cvae_pre_ns:
+        if self.use_world_model:
             all_tuple.append(("cvae", self.cvae, self.cvae_optimizer))
+        elif self.use_spm_dest_room:
+            all_tuple.append((
+                "spm_cvae", self.spm_cvae, self.spm_cvae_optimizer
+            ))
         for param in all_tuple:
             create_state(*param)
         torch.save(states, path)
@@ -364,6 +403,12 @@ class Seq2SeqAgent(BaseAgent):
 
         def recover_state(name, model, optimizer):
             if name not in states:
+                if name == 'spm_cvae':
+                    print(
+                        'Checkpoint has no spm_cvae state; initializing the '
+                        'SPM-CVAE from scratch'
+                    )
+                    return
                 raise RuntimeError(
                     "Checkpoint %s does not contain model '%s'" % (path, name)
                 )
@@ -418,8 +463,12 @@ class Seq2SeqAgent(BaseAgent):
         all_tuple = [("vln_bert", self.vln_bert, self.vln_bert_optimizer),
                      ("critic", self.critic, self.critic_optimizer)]
         
-        if self.cvae_pre_ns:
+        if self.use_world_model:
             all_tuple.append(("cvae", self.cvae, self.cvae_optimizer))
+        elif self.use_spm_dest_room:
+            all_tuple.append((
+                "spm_cvae", self.spm_cvae, self.spm_cvae_optimizer
+            ))
 
         for param in all_tuple:
             recover_state(*param)

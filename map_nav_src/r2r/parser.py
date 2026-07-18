@@ -18,6 +18,16 @@ def parse_args():
     parser.add_argument('--expl_max_ratio', type=float, default=0.6)
     parser.add_argument('--expert_policy', default='spl', choices=['spl', 'ndtw'])
 
+    # SPM + destination room type experiment
+    parser.add_argument('--use_spm_dest_room', action='store_true', default=False)
+    parser.add_argument('--dest_room_type_file', type=str, default=None)
+    parser.add_argument('--room_type_feat_file', type=str, default=None)
+    parser.add_argument('--room_type_feat_size', type=int, default=2048)
+    parser.add_argument('--pred_horizon', type=int, default=1)
+    parser.add_argument('--multistep_loss_gamma', type=float, default=1.0)
+    parser.add_argument('--world_model_beta', type=float, default=0.0)
+    parser.add_argument('--pre_action_loss_weight', type=float, default=1.0)
+
     # distributional training (single-node, multiple-gpus)
     parser.add_argument('--world_size', type=int, default=1, help='number of gpus')
     parser.add_argument('--local_rank', type=int, default=-1)
@@ -47,6 +57,7 @@ def parse_args():
     parser.add_argument('--entropy_loss_weight', type=float, default=0.01)
 
     parser.add_argument("--features", type=str, default='vitbase')
+    parser.add_argument('--img_ft_file', type=str, default=None)
 
     parser.add_argument('--fix_lang_embedding', action='store_true', default=False)
     parser.add_argument('--fix_pano_embedding', action='store_true', default=False)
@@ -101,6 +112,17 @@ def parse_args():
 
     args, _ = parser.parse_known_args()
 
+    if args.pred_horizon < 1:
+        parser.error('--pred_horizon must be >= 1')
+    if not 0.0 <= args.multistep_loss_gamma <= 1.0:
+        parser.error('--multistep_loss_gamma must be in [0, 1]')
+    if args.world_model_beta < 0:
+        parser.error('--world_model_beta must be >= 0')
+    if args.pre_action_loss_weight < 0:
+        parser.error('--pre_action_loss_weight must be >= 0')
+    if args.room_type_feat_size < 1:
+        parser.error('--room_type_feat_size must be >= 1')
+
     args = postprocess_args(args)
 
     return args
@@ -109,11 +131,36 @@ def parse_args():
 def postprocess_args(args):
     ROOTDIR = args.root_dir
 
+    repo_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+    if args.room_type_feat_file is None:
+        args.room_type_feat_file = os.path.join(
+            repo_dir,
+            'RT-prompt-RecBERT-main',
+            'obj_stat',
+            'room_type_feat.tsv',
+        )
+    args.cvae_pre_ns = args.use_spm_dest_room
+
+    if args.use_spm_dest_room:
+        if not os.path.isfile(args.room_type_feat_file):
+            raise FileNotFoundError(
+                'Room-type feature file does not exist: %s' %
+                args.room_type_feat_file
+            )
+        if args.dest_room_type_file and not os.path.isfile(args.dest_room_type_file):
+            raise FileNotFoundError(
+                'Destination room-type mapping does not exist: %s' %
+                args.dest_room_type_file
+            )
+
     # Setup input paths
     ft_file_map = {
         'vitbase': 'pth_vit_base_patch16_224_imagenet.hdf5',
     }
-    args.img_ft_file = os.path.join(ROOTDIR, 'R2R', 'features', ft_file_map[args.features])
+    if args.img_ft_file is None:
+        args.img_ft_file = os.path.join(
+            ROOTDIR, 'R2R', 'features', ft_file_map[args.features]
+        )
 
     args.connectivity_dir = os.path.join(ROOTDIR, 'R2R', 'connectivity')
     args.scan_data_dir = os.path.join(ROOTDIR, 'Matterport3D', 'v1_unzip_scans')
@@ -131,4 +178,3 @@ def postprocess_args(args):
     os.makedirs(args.pred_dir, exist_ok=True)
 
     return args
-

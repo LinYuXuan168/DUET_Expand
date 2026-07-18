@@ -322,6 +322,182 @@ class ConditionalVAE(nn.Module):
         return decoded, mu, log_var
 
 
+class SPMConditionalVAE(nn.Module):
+    """DUET world model conditioned by destination semantics.
+
+    The state predicted by this module lives in DUET's 768-dimensional graph
+    space.  The semantic bottleneck follows the SPM implementation described in
+    the experiment report: the selected-view semantic and destination semantic
+    are projected to 256 dimensions, concatenated, and fused before attending
+    back into the language-conditioned state.
+    """
+
+    def __init__(
+        self,
+        view_feat_size=768,
+        room_type_feat_size=2048,
+        state_dim=768,
+        semantic_dim=256,
+        pred_horizon=1,
+        num_cross_attn_layers=3,
+    ):
+        super().__init__()
+        if pred_horizon < 1:
+            raise ValueError('pred_horizon must be >= 1')
+
+        self.view_feat_size = view_feat_size
+        self.room_type_feat_size = room_type_feat_size
+        self.state_dim = state_dim
+        self.semantic_dim = semantic_dim
+        self.pred_horizon = pred_horizon
+
+        # Standard DUET R2R features are already 768-dimensional.  Keeping the
+        # identity path also makes reconstruction targets stationary.
+        if view_feat_size == state_dim:
+            self.state_adapter = nn.Identity()
+        else:
+            self.state_adapter = nn.Sequential(
+                nn.Linear(view_feat_size, state_dim),
+                nn.LayerNorm(state_dim),
+                nn.ReLU(),
+            )
+
+        self.encoder_base = nn.Sequential(
+            nn.Linear(state_dim, state_dim),
+            nn.LayerNorm(state_dim),
+            nn.ReLU(),
+            nn.Linear(state_dim, state_dim),
+            nn.LayerNorm(state_dim),
+            nn.ReLU(),
+        )
+        self.language_cross_attn = MultiLayerCrossAttention(
+            num_layers=num_cross_attn_layers,
+            query_dim=state_dim,
+            key_dim=state_dim,
+            hidden_dim=512,
+            num_heads=8,
+        )
+        self.encoder_post = nn.Sequential(
+            nn.Linear(state_dim, state_dim),
+            nn.LayerNorm(state_dim),
+            nn.ReLU(),
+        )
+
+        self.view_semantic_projection = nn.Sequential(
+            nn.Linear(view_feat_size, semantic_dim),
+            nn.ReLU(),
+            nn.Linear(semantic_dim, semantic_dim),
+        )
+        self.room_semantic_projection = nn.Sequential(
+            nn.Linear(room_type_feat_size, semantic_dim),
+            nn.ReLU(),
+            nn.Linear(semantic_dim, semantic_dim),
+        )
+        self.spm = nn.Sequential(
+            nn.Linear(semantic_dim * 2, semantic_dim),
+            nn.ReLU(),
+            nn.Linear(semantic_dim, semantic_dim),
+        )
+        self.spm_cross_attn = MultiLayerCrossAttention(
+            num_layers=num_cross_attn_layers,
+            query_dim=state_dim,
+            key_dim=semantic_dim,
+            hidden_dim=512,
+            num_heads=8,
+        )
+        self.condition_fusion = nn.Sequential(
+            nn.Linear(state_dim * 2, state_dim),
+            nn.LayerNorm(state_dim),
+            nn.ReLU(),
+        )
+
+        self.mu = nn.Linear(state_dim, state_dim)
+        self.log_var = nn.Linear(state_dim, state_dim)
+        self.decoder = nn.Sequential(
+            nn.Linear(state_dim * 2, state_dim),
+            nn.LayerNorm(state_dim),
+            nn.ReLU(),
+            nn.Linear(state_dim, state_dim),
+            nn.LayerNorm(state_dim),
+            nn.ReLU(),
+            nn.Linear(state_dim, pred_horizon * state_dim),
+        )
+
+    def encode_state_target(self, view_fts):
+        """Convert raw panorama features to the CVAE reconstruction space."""
+        return self.state_adapter(view_fts)
+
+    def reparameterize(self, mu, log_var):
+        if not self.training:
+            return mu
+        std = torch.exp(0.5 * log_var)
+        return mu + torch.randn_like(std) * std
+
+    def _semantic_target(self, target_visual_fts, target_room_type_fts):
+        if target_visual_fts is not None:
+            target = self.view_semantic_projection(target_visual_fts.detach())
+        elif target_room_type_fts is not None:
+            target = self.room_semantic_projection(target_room_type_fts.detach())
+        else:
+            raise ValueError(
+                'SPMConditionalVAE requires target_visual_fts or '
+                'target_room_type_fts'
+            )
+        return F.normalize(target, p=2, dim=-1)
+
+    def forward(
+        self,
+        selected_view_fts,
+        lang_feat,
+        lang_mask,
+        pre_action_embed,
+        target_visual_fts=None,
+        target_room_type_fts=None,
+    ):
+        if selected_view_fts.dim() == 3:
+            selected_view_fts = selected_view_fts.squeeze(1)
+        if pre_action_embed.dim() == 2:
+            pre_action_embed = pre_action_embed.unsqueeze(1)
+
+        state = self.encode_state_target(selected_view_fts)
+        query = self.encoder_base(state).unsqueeze(1)
+        language_state = self.language_cross_attn(
+            query=query,
+            key_value=lang_feat,
+            mask=lang_mask,
+        )
+        language_state = self.encoder_post(language_state)
+
+        view_semantic = self.view_semantic_projection(
+            selected_view_fts.detach()
+        ).unsqueeze(1)
+        view_semantic = F.normalize(view_semantic, p=2, dim=-1)
+        target_semantic = self._semantic_target(
+            target_visual_fts,
+            target_room_type_fts,
+        )
+        if target_semantic.dim() == 2:
+            target_semantic = target_semantic.unsqueeze(1)
+        z_sp = self.spm(torch.cat([view_semantic, target_semantic], dim=-1))
+
+        semantic_state = self.spm_cross_attn(
+            query=language_state,
+            key_value=z_sp,
+        )
+        condition = self.condition_fusion(
+            torch.cat([language_state, semantic_state], dim=-1)
+        )
+
+        mu = self.mu(condition)
+        log_var = self.log_var(condition)
+        z = self.reparameterize(mu, log_var)
+        decoded = self.decoder(torch.cat([z, pre_action_embed], dim=-1))
+        decoded = decoded.reshape(
+            selected_view_fts.size(0), self.pred_horizon, self.state_dim
+        )
+        return decoded, mu, log_var
+
+
 
 # # Define a loss function that combines binary cross-entropy and Kullback-Leibler divergence
 # def loss_function(recon_x, x, mu, logvar):

@@ -330,6 +330,13 @@ class ReverieObjectNavBatch(object):
                 'gt_obj_id': item['objId'],
                 'path_id' : item['path_id']
             }
+            # Destination-room annotations are optional.  Keeping them on the
+            # observation lets the SPM experiment use either enriched
+            # annotations or an external instruction-id mapping without
+            # changing the standard REVERIE data path.
+            for room_key in ('dest_room_type', 'goal_room_type', 'room_type'):
+                if room_key in item:
+                    ob[room_key] = item[room_key]
             # RL reward. The negative distance between the state and the final state
             # There are multiple gt end viewpoints on REVERIE. 
             if ob['instr_id'] in self.gt_trajs:
@@ -417,4 +424,3 @@ class ReverieObjectNavBatch(object):
             'rgspl': np.mean(metrics['rgspl']) * 100,
         }
         return avg_metrics, metrics
-

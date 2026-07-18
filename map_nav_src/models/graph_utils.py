@@ -93,8 +93,9 @@ class FloydGraph(object):
 
 
 class GraphMap(object):
-    def __init__(self, start_vp):
+    def __init__(self, start_vp, image_feat_size=768):
         self.start_vp = start_vp    # start viewpoint
+        self.image_feat_size = image_feat_size
 
         self.node_positions = {}             # viewpoint to position (x, y, z)
         self.graph = FloydGraph()   # shortest path graph
@@ -108,21 +109,33 @@ class GraphMap(object):
     def update_graph(self, ob):
         self.node_positions[ob['viewpoint']] = ob['position']
         if ob['viewpoint'] not in self.node_state_fts:
-            view_state_fts = ob['feature'][:,:768].mean(axis=0)
-            obj_state_fts = ob['obj_img_fts'].mean(axis=0)
-            state_fts = np.concatenate([view_state_fts, obj_state_fts])
+            view_state_fts = ob['feature'][:, :self.image_feat_size].mean(axis=0)
+            if 'obj_img_fts' in ob:
+                obj_img_fts = ob['obj_img_fts']
+                if len(obj_img_fts) == 0:
+                    obj_state_fts = np.zeros(
+                        (self.image_feat_size,), dtype=np.float32
+                    )
+                else:
+                    obj_state_fts = obj_img_fts.mean(axis=0)
+                state_fts = np.concatenate([view_state_fts, obj_state_fts])
+            else:
+                state_fts = view_state_fts
             self.node_state_fts[ob['viewpoint']] = state_fts
             if ob['viewpoint'] not in self.node_img_fts:
-                self.node_img_fts[ob['viewpoint']] = state_fts
+                self.node_img_fts[ob['viewpoint']] = view_state_fts
 
         for cc in ob['candidate']:
             self.node_positions[cc['viewpointId']] = cc['position']
             dist = calc_position_distance(ob['position'], cc['position'])
             self.graph.add_edge(ob['viewpoint'], cc['viewpointId'], dist)
             if cc['viewpointId'] not in self.node_state_fts:
-                self.node_state_fts[cc['viewpointId']] = cc['cand_state_fts']
+                self.node_state_fts[cc['viewpointId']] = cc.get(
+                    'cand_state_fts', cc['feature'][:self.image_feat_size]
+                )
             if cc['viewpointId'] not in self.node_img_fts:
-                self.node_img_fts[cc['viewpointId']] = cc['feature'][:768]
+                self.node_img_fts[cc['viewpointId']] = \
+                    cc['feature'][:self.image_feat_size]
         self.graph.update(ob['viewpoint'])
 
     def update_node_embed(self, vp, embed, rewrite=False):
@@ -171,7 +184,7 @@ class GraphMap(object):
         if vp in self.node_img_fts:
             return self.node_img_fts[vp]
         else:
-            return np.zeros((768,))
+            return np.zeros((self.image_feat_size,), dtype=np.float32)
 
 
     def save_to_json(self):
@@ -191,8 +204,5 @@ class GraphMap(object):
         for k, v in self.graph._dis.items():
             for kk in v.keys():
                 edges.append((k, kk))
-                
+
         return {'nodes': nodes, 'edges': edges}
-    
-    
-    

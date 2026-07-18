@@ -48,3 +48,66 @@ Use pseudo interative demonstrator to fine-tune the model:
 cd map_nav_src
 bash scripts/run_reverie.sh # (run_soon.sh, run_r2r.sh)
 ```
+
+### R2R SPM + destination-room experiment
+
+The DUET version of the destination-room experiment adds a semantic
+perception module and a one-step conditional world model before the final
+global action decision. Training conditions SPM on the visual feature of the
+ground-truth destination; validation and test condition it on the 2048-D room
+prototype selected from `dest_room_type`, `goal_room_type`, `room_type`, or an
+external instruction-id mapping.
+
+Generate optional room labels and an instruction-level mapping with:
+
+```bash
+python scripts/add_dest_room_type_to_r2r.py \
+  datasets/R2R/annotations/R2R_train_enc.json \
+  datasets/R2R/annotations/R2R_train_enc_with_dest_room_type.json
+python scripts/build_r2r_pathlevel_dest_room_type_files.py \
+  datasets/R2R/annotations/R2R_train_enc_with_dest_room_type.json \
+  datasets/R2R/annotations/R2R_train_dest_room_type.json
+```
+
+Run from `map_nav_src`. `DEST_ROOM_TYPE_FILE` may be omitted when the fixed
+annotation files already contain a supported room-type field.
+
+```bash
+DEST_ROOM_TYPE_FILE=../datasets/R2R/annotations/R2R_dest_room_type.json \
+  bash scripts/run_r2r_spm_dest.sh
+MODE=test bash scripts/run_r2r_spm_dest.sh
+```
+
+### REVERIE SPM + destination-room experiment
+
+The REVERIE variant keeps DUET's object-grounding branch and adds the same
+destination-semantic SPM before the final navigation action. During training,
+SPM uses the mean 768-D panorama feature at the ground-truth destination.
+Validation and test use a 2048-D destination-room prototype. The legacy
+`--use_world_model` CVAE and `--use_spm_dest_room` are separate, mutually
+exclusive experiments.
+
+From the `duet` directory, build one external mapping for all official splits:
+
+```bash
+python scripts/build_reverie_dest_room_type_file.py
+```
+
+By default this reads the sibling `datasets/REVERIE/annotations` directory and
+writes `REVERIE_dest_room_type.json` there without changing the source
+annotations. Use `--annotation-dir`, `--output`, `--splits`, or
+`--debug-jsonl` to override those paths or retain rule-level diagnostics.
+
+The launcher resolves both `duet` and its sibling `datasets` directory, so it
+can be called from any working directory:
+
+```bash
+bash map_nav_src/scripts/run_reverie_spm_dest.sh
+MODE=test bash map_nav_src/scripts/run_reverie_spm_dest.sh
+```
+
+Common overrides are `DATA_ROOT`, `DEST_ROOM_TYPE_FILE`,
+`ROOM_TYPE_FEAT_FILE`, `BERT_CKPT_FILE`, `RESUME_FILE`, `OUTDIR`,
+`CUDA_DEVICE`, `SEED`, and `BATCH_SIZE`. To resume training from a checkpoint,
+set `RESUME_FILE` and run the same launcher; `MODE=test` uses `RESUME_FILE`
+directly for evaluation/submission.

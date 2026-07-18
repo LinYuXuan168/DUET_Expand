@@ -108,6 +108,7 @@ class Seq2SeqAgent(BaseAgent):
 
         self.default_gpu = is_default_gpu(self.args)
         self.rank = rank
+        self.use_spm_dest_room = getattr(self.args, 'use_spm_dest_room', False)
 
         # Models
         self._build_model()
@@ -115,8 +116,17 @@ class Seq2SeqAgent(BaseAgent):
         if self.args.world_size > 1:
             self.vln_bert = DDP(self.vln_bert, device_ids=[self.rank], find_unused_parameters=True)
             self.critic = DDP(self.critic, device_ids=[self.rank], find_unused_parameters=True)
+            if self.use_spm_dest_room:
+                self.spm_cvae = DDP(
+                    self.spm_cvae,
+                    device_ids=[self.rank],
+                    find_unused_parameters=True,
+                )
 
-        self.models = (self.vln_bert, self.critic)
+        if self.use_spm_dest_room:
+            self.models = (self.vln_bert, self.critic, self.spm_cvae)
+        else:
+            self.models = (self.vln_bert, self.critic)
         self.device = torch.device('cuda:%d'%self.rank) 
 
         # Optimizers
@@ -135,7 +145,17 @@ class Seq2SeqAgent(BaseAgent):
 
         self.vln_bert_optimizer = optimizer(self.vln_bert.parameters(), lr=self.args.lr)
         self.critic_optimizer = optimizer(self.critic.parameters(), lr=self.args.lr)
-        self.optimizers = (self.vln_bert_optimizer, self.critic_optimizer)
+        if self.use_spm_dest_room:
+            self.spm_cvae_optimizer = optimizer(
+                self.spm_cvae.parameters(), lr=self.args.lr
+            )
+            self.optimizers = (
+                self.vln_bert_optimizer,
+                self.critic_optimizer,
+                self.spm_cvae_optimizer,
+            )
+        else:
+            self.optimizers = (self.vln_bert_optimizer, self.critic_optimizer)
 
         # Evaluations
         self.criterion = nn.CrossEntropyLoss(ignore_index=self.args.ignoreid, reduction='sum')
@@ -153,9 +173,13 @@ class Seq2SeqAgent(BaseAgent):
         if use_dropout:
             self.vln_bert.train()
             self.critic.train()
+            if self.use_spm_dest_room:
+                self.spm_cvae.train()
         else:
             self.vln_bert.eval()
             self.critic.eval()
+            if self.use_spm_dest_room:
+                self.spm_cvae.eval()
         if viz:
             super().test_viz(iters=iters)
         else:
@@ -167,14 +191,19 @@ class Seq2SeqAgent(BaseAgent):
 
         self.vln_bert.train()
         self.critic.train()
+        if self.use_spm_dest_room:
+            self.spm_cvae.train()
 
         self.losses = []
         for iter in range(1, n_iters + 1):
 
             self.vln_bert_optimizer.zero_grad()
             self.critic_optimizer.zero_grad()
+            if self.use_spm_dest_room:
+                self.spm_cvae_optimizer.zero_grad()
 
             self.loss = 0
+            self._reset_world_model_loss()
 
             if self.args.train_alg == 'imitation':
                 self.feedback = 'teacher'
@@ -198,13 +227,33 @@ class Seq2SeqAgent(BaseAgent):
                 self.feedback = 'sample'
                 self.rollout(train_ml=None, train_rl=True, **kwargs)
 
-            #print(self.rank, iter, self.loss)
-            self.loss.backward()
+            total_loss = self.loss
+            world_model_loss = None
+            if self.use_spm_dest_room:
+                world_model_result = self._finalize_world_model_loss()
+                if world_model_result is not None:
+                    world_model_loss, recon_loss, kl_loss = world_model_result
+                    total_loss = total_loss + world_model_loss
+                    self.logs['world_model_loss'].append(
+                        world_model_loss.detach().item()
+                    )
+                    self.logs['world_model_recon'].append(
+                        recon_loss.detach().item()
+                    )
+                    self.logs['world_model_kl'].append(
+                        kl_loss.detach().item()
+                    )
+
+            total_loss.backward()
 
             torch.nn.utils.clip_grad_norm_(self.vln_bert.parameters(), 40.)
+            if world_model_loss is not None:
+                torch.nn.utils.clip_grad_norm_(self.spm_cvae.parameters(), 40.)
 
             self.vln_bert_optimizer.step()
             self.critic_optimizer.step()
+            if world_model_loss is not None:
+                self.spm_cvae_optimizer.step()
 
             if self.args.aug is None:
                 print_progress(iter, n_iters+1, prefix='Progress:', suffix='Complete', bar_length=50)
@@ -222,6 +271,10 @@ class Seq2SeqAgent(BaseAgent):
             }
         all_tuple = [("vln_bert", self.vln_bert, self.vln_bert_optimizer),
                      ("critic", self.critic, self.critic_optimizer)]
+        if self.use_spm_dest_room:
+            all_tuple.append(
+                ("spm_cvae", self.spm_cvae, self.spm_cvae_optimizer)
+            )
         for param in all_tuple:
             create_state(*param)
         torch.save(states, path)
@@ -231,6 +284,16 @@ class Seq2SeqAgent(BaseAgent):
         states = torch.load(path, map_location=lambda storage, loc: storage)
 
         def recover_state(name, model, optimizer):
+            if name not in states:
+                if name == 'spm_cvae':
+                    print(
+                        'Checkpoint has no spm_cvae state; initializing the '
+                        'SPM-CVAE from scratch'
+                    )
+                    return
+                raise RuntimeError(
+                    "Checkpoint %s does not contain model '%s'" % (path, name)
+                )
             state = model.state_dict()
             model_keys = set(state.keys())
             load_keys = set(states[name]['state_dict'].keys())
@@ -256,8 +319,27 @@ class Seq2SeqAgent(BaseAgent):
                 optimizer.load_state_dict(states[name]['optimizer'])
         all_tuple = [("vln_bert", self.vln_bert, self.vln_bert_optimizer),
                      ("critic", self.critic, self.critic_optimizer)]
+        if self.use_spm_dest_room:
+            all_tuple.append(
+                ("spm_cvae", self.spm_cvae, self.spm_cvae_optimizer)
+            )
         for param in all_tuple:
             recover_state(*param)
         return states['vln_bert']['epoch'] - 1
 
+    def _reset_world_model_loss(self):
+        self.world_recon_numerator = 0.0
+        self.world_recon_denominator = 0.0
+        self.world_kl_numerator = 0.0
+        self.world_kl_denominator = 0.0
+
+    def _finalize_world_model_loss(self):
+        if not torch.is_tensor(self.world_recon_numerator):
+            return None
+        recon_loss = self.world_recon_numerator / \
+            self.world_recon_denominator.clamp_min(1.0)
+        kl_loss = self.world_kl_numerator / \
+            self.world_kl_denominator.clamp_min(1.0)
+        total = recon_loss + self.args.world_model_beta * kl_loss
+        return total, recon_loss, kl_loss
 

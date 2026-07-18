@@ -17,9 +17,19 @@ def parse_args():
     parser.add_argument('--expl_max_ratio', type=float, default=0.6)
     parser.add_argument('--loss_nav_3', action='store_true', default=False)
 
-    # Multi-step world model
-    parser.add_argument('--use_world_model', action='store_true', default=False)
+    # Auxiliary world models.  The legacy CVAE and destination-room SPM use
+    # different state encoders/checkpoints and therefore cannot run together.
+    world_model_group = parser.add_mutually_exclusive_group()
+    world_model_group.add_argument(
+        '--use_world_model', action='store_true', default=False
+    )
+    world_model_group.add_argument(
+        '--use_spm_dest_room', action='store_true', default=False
+    )
     parser.add_argument('--vae_ckpt_file', type=str, default=None)
+    parser.add_argument('--dest_room_type_file', type=str, default=None)
+    parser.add_argument('--room_type_feat_file', type=str, default=None)
+    parser.add_argument('--room_type_feat_size', type=int, default=2048)
     parser.add_argument(
         '--pred_horizon', type=int, default=3,
         help='number of future 768-dimensional states to predict'
@@ -32,6 +42,7 @@ def parse_args():
         '--world_model_beta', type=float, default=3.0,
         help='KL weight for the CVAE world model'
     )
+    parser.add_argument('--pre_action_loss_weight', type=float, default=1.0)
 
     # distributional training (single-node, multiple-gpus)
     parser.add_argument('--world_size', type=int, default=1, help='number of gpus')
@@ -127,6 +138,10 @@ def parse_args():
         parser.error('--multistep_loss_gamma must be in [0, 1]')
     if args.world_model_beta < 0:
         parser.error('--world_model_beta must be >= 0')
+    if args.pre_action_loss_weight < 0:
+        parser.error('--pre_action_loss_weight must be >= 0')
+    if args.room_type_feat_size < 1:
+        parser.error('--room_type_feat_size must be >= 1')
     if args.use_world_model and not args.vae_ckpt_file:
         parser.error('--vae_ckpt_file is required with --use_world_model')
     if args.use_world_model and (
@@ -136,6 +151,10 @@ def parse_args():
             '--use_world_model currently requires --image_feat_size 768 '
             'and --obj_feat_size 768'
         )
+    if args.use_spm_dest_room and args.image_feat_size != 768:
+        parser.error(
+            '--use_spm_dest_room currently requires --image_feat_size 768'
+        )
 
     args = postprocess_args(args)
 
@@ -144,6 +163,29 @@ def parse_args():
 
 def postprocess_args(args):
     ROOTDIR = args.root_dir
+
+    repo_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+    if args.room_type_feat_file is None:
+        args.room_type_feat_file = os.path.join(
+            repo_dir,
+            'RT-prompt-RecBERT-main',
+            'obj_stat',
+            'room_type_feat.tsv',
+        )
+
+    if args.use_spm_dest_room:
+        if not os.path.isfile(args.room_type_feat_file):
+            raise FileNotFoundError(
+                'Room-type feature file does not exist: %s' %
+                args.room_type_feat_file
+            )
+        if args.dest_room_type_file and not os.path.isfile(
+            args.dest_room_type_file
+        ):
+            raise FileNotFoundError(
+                'Destination room-type mapping does not exist: %s' %
+                args.dest_room_type_file
+            )
 
     # Setup input paths
     ft_file_map = {

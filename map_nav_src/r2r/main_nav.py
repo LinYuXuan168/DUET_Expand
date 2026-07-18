@@ -177,6 +177,16 @@ def train(args, train_env, val_envs, aug_env=None, rank=-1):
             writer.add_scalar("policy_entropy", entropy, idx)
             writer.add_scalar("loss/RL_loss", RL_loss, idx)
             writer.add_scalar("loss/IL_loss", IL_loss, idx)
+            if args.use_spm_dest_room and listner.logs['world_model_loss']:
+                world_model_loss = sum(listner.logs['world_model_loss']) / \
+                    len(listner.logs['world_model_loss'])
+                world_model_recon = sum(listner.logs['world_model_recon']) / \
+                    len(listner.logs['world_model_recon'])
+                world_model_kl = sum(listner.logs['world_model_kl']) / \
+                    len(listner.logs['world_model_kl'])
+                writer.add_scalar('loss/world_model', world_model_loss, idx)
+                writer.add_scalar('loss/world_model_recon', world_model_recon, idx)
+                writer.add_scalar('loss/world_model_kl', world_model_kl, idx)
             writer.add_scalar("total_actions", total, idx)
             writer.add_scalar("max_length", length, idx)
             write_to_record_file(

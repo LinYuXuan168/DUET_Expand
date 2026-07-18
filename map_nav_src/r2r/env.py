@@ -274,6 +274,11 @@ class R2RNavBatch(object):
                 'gt_path' : item['path'],
                 'path_id' : item['path_id']
             }
+            # Destination-room annotations are optional and remain transparent
+            # to the standard DUET experiment.
+            for room_key in ('dest_room_type', 'goal_room_type', 'room_type'):
+                if room_key in item:
+                    ob[room_key] = item[room_key]
             # RL reward. The negative distance between the state and the final state
             # There are multiple gt end viewpoints on REVERIE. 
             if ob['instr_id'] in self.gt_trajs:

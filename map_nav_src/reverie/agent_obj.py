@@ -1,6 +1,8 @@
 import json
 import os
 import sys
+import base64
+import re
 import numpy as np
 import random
 import math
@@ -22,7 +24,12 @@ from .agent_base import Seq2SeqAgent
 from models.graph_utils import GraphMap
 from models.model import VLNBert, Critic
 from models.ops import pad_tensors_wgrad
-from models.cvae import AutoEncoderModel, ConditionalVAE, extract_encoder_weights
+from models.cvae import (
+    AutoEncoderModel,
+    ConditionalVAE,
+    SPMConditionalVAE,
+    extract_encoder_weights,
+)
 
 
 class GMapObjectNavAgent(Seq2SeqAgent):
@@ -47,6 +54,229 @@ class GMapObjectNavAgent(Seq2SeqAgent):
 
             self.cvae = ConditionalVAE(pred_horizon=self.args.pred_horizon).cuda()
             self.future_state_cache = {}
+        elif self.use_spm_dest_room:
+            self.spm_cvae = SPMConditionalVAE(
+                view_feat_size=self.args.image_feat_size,
+                room_type_feat_size=self.args.room_type_feat_size,
+                state_dim=768,
+                semantic_dim=256,
+                pred_horizon=self.args.pred_horizon,
+            ).cuda()
+            self._load_room_type_features()
+            self._load_dest_room_type_map()
+            self.target_visual_cache = {}
+
+    @staticmethod
+    def _normalize_room_type(value):
+        return re.sub(r'[^a-z0-9]+', '', str(value).strip().lower())
+
+    def _load_room_type_features(self):
+        aliases = {
+            'diningroom': 'diningroom',
+            'livingroom': 'livingroom',
+            'homeoffice': 'office',
+            'garageindoor': 'garage',
+            'libraryindoor': 'library',
+            'recreationroom': 'rec',
+            'utilityroom': 'utilityroom',
+            'wetbar': 'bar',
+            'entrancehall': 'entryway',
+            'balconyinterior': 'balcony',
+        }
+        self.room_type_names = []
+        self.room_type_features = []
+        self.room_type_name_to_idx = {}
+
+        with open(self.args.room_type_feat_file, 'r') as infile:
+            for line_number, line in enumerate(infile, 1):
+                parts = line.rstrip('\n').split('\t')
+                if len(parts) < 2:
+                    raise ValueError(
+                        'Malformed room feature row %d in %s' % (
+                            line_number, self.args.room_type_feat_file
+                        )
+                    )
+                name = parts[0].strip()
+                try:
+                    array = np.frombuffer(
+                        base64.b64decode(parts[-1]), dtype=np.float32
+                    )
+                except Exception as exc:
+                    raise ValueError(
+                        'Invalid base64 feature at row %d in %s' % (
+                            line_number, self.args.room_type_feat_file
+                        )
+                    ) from exc
+                if array.size == 0 or \
+                        array.size % self.args.room_type_feat_size != 0:
+                    raise ValueError(
+                        'Room feature %s has %d values; expected a multiple '
+                        'of %d' % (
+                            name, array.size, self.args.room_type_feat_size
+                        )
+                    )
+                feature = array.reshape(
+                    -1, self.args.room_type_feat_size
+                ).mean(axis=0)
+                idx = len(self.room_type_names)
+                self.room_type_names.append(name)
+                self.room_type_features.append(
+                    torch.from_numpy(feature.copy()).float()
+                )
+                self.room_type_name_to_idx[
+                    self._normalize_room_type(name)
+                ] = idx
+
+        if not self.room_type_features:
+            raise ValueError(
+                'No room-type features found in %s' %
+                self.args.room_type_feat_file
+            )
+        for alias, canonical in aliases.items():
+            canonical_idx = self.room_type_name_to_idx.get(
+                self._normalize_room_type(canonical)
+            )
+            if canonical_idx is not None:
+                self.room_type_name_to_idx[alias] = canonical_idx
+
+        self.room_type_feature_tensor = torch.stack(
+            self.room_type_features, dim=0
+        )
+        self.unknown_room_type_idx = self.room_type_name_to_idx.get('unk')
+
+    def _load_dest_room_type_map(self):
+        self.dest_room_type_map = {}
+        if self.args.dest_room_type_file:
+            with open(self.args.dest_room_type_file, 'r') as infile:
+                mapping = json.load(infile)
+            if not isinstance(mapping, dict):
+                raise ValueError(
+                    '--dest_room_type_file must contain a JSON object'
+                )
+            self.dest_room_type_map = mapping
+
+    def _room_type_index(self, value):
+        if isinstance(value, dict):
+            for key in (
+                'dest_room_type', 'goal_room_type', 'room_type', 'label',
+                'cls_idx'
+            ):
+                if key in value:
+                    idx = self._room_type_index(value[key])
+                    if idx is not None:
+                        return idx
+            return None
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                idx = self._room_type_index(item)
+                if idx is not None:
+                    return idx
+            return None
+        if isinstance(value, (int, np.integer)):
+            idx = int(value)
+            return idx if 0 <= idx < len(self.room_type_names) else None
+        if value is None:
+            return None
+        value_text = str(value).strip()
+        if value_text.isdigit():
+            idx = int(value_text)
+            if 0 <= idx < len(self.room_type_names):
+                return idx
+        return self.room_type_name_to_idx.get(
+            self._normalize_room_type(value_text)
+        )
+
+    def _observation_room_type_index(self, ob):
+        for key in ('dest_room_type', 'goal_room_type', 'room_type'):
+            idx = self._room_type_index(ob.get(key))
+            if idx is not None:
+                return idx
+
+        lookup_keys = [
+            ob.get('instr_id'),
+            ob.get('path_id'),
+            '%s_%s' % (ob['scan'], ob['gt_path'][-1]),
+        ]
+        for key in lookup_keys:
+            if key is None:
+                continue
+            idx = self._room_type_index(
+                self.dest_room_type_map.get(str(key))
+            )
+            if idx is not None:
+                return idx
+        return self.unknown_room_type_idx
+
+    def _destination_room_type_features(self, obs):
+        features = []
+        for ob in obs:
+            idx = self._observation_room_type_index(ob)
+            if idx is None:
+                features.append(torch.zeros(self.args.room_type_feat_size))
+            else:
+                features.append(self.room_type_feature_tensor[idx])
+        return torch.stack(features, dim=0).to(self.device).unsqueeze(1)
+
+    def _selected_view_features(self, gmaps, vpids):
+        return torch.from_numpy(np.stack([
+            gmap.get_node_img_fts(vpid)
+            for gmap, vpid in zip(gmaps, vpids)
+        ])).float().to(self.device)
+
+    def _raw_panorama_feature(self, scan, viewpoint):
+        cache_key = (scan, viewpoint)
+        if cache_key not in self.target_visual_cache:
+            feature = self.env.env.feat_db.get_image_feature(
+                scan, viewpoint
+            ).mean(axis=0)
+            self.target_visual_cache[cache_key] = torch.from_numpy(
+                feature.copy()
+            ).float()
+        return self.target_visual_cache[cache_key].to(self.device)
+
+    def _destination_visual_features(self, obs):
+        return torch.stack([
+            self._raw_panorama_feature(ob['scan'], ob['gt_path'][-1])
+            for ob in obs
+        ], dim=0).unsqueeze(1)
+
+    def _spm_future_state_targets(self, obs, pre_action_vpids, ended):
+        batch_targets, batch_masks = [], []
+        spm_module = self.spm_cvae.module \
+            if hasattr(self.spm_cvae, 'module') else self.spm_cvae
+
+        for i, ob in enumerate(obs):
+            future_vpids = []
+            pre_action_vpid = pre_action_vpids[i]
+            if not ended[i] and pre_action_vpid is not None:
+                future_vpids = self.env.shortest_paths[
+                    ob['scan']
+                ][pre_action_vpid][ob['gt_path'][-1]][
+                    :self.args.pred_horizon
+                ]
+
+            step_targets, step_masks = [], []
+            for step in range(self.args.pred_horizon):
+                if step < len(future_vpids):
+                    raw_target = self._raw_panorama_feature(
+                        ob['scan'], future_vpids[step]
+                    )
+                    with torch.no_grad():
+                        state_target = spm_module.encode_state_target(
+                            raw_target.unsqueeze(0)
+                        ).squeeze(0)
+                    step_targets.append(state_target)
+                    step_masks.append(1.0)
+                else:
+                    step_targets.append(
+                        torch.zeros(768, device=self.device)
+                    )
+                    step_masks.append(0.0)
+            batch_targets.append(torch.stack(step_targets, dim=0))
+            batch_masks.append(torch.tensor(
+                step_masks, dtype=torch.float32, device=self.device
+            ))
+        return torch.stack(batch_targets), torch.stack(batch_masks)
 
     def _language_variable(self, obs):
         seq_lengths = [len(ob['instr_encoding']) for ob in obs]
@@ -436,7 +666,51 @@ class GMapObjectNavAgent(Seq2SeqAgent):
                 'txt_masks': language_inputs['txt_masks'],
             })
 
-            if self.cvae_pre_ns:
+            if self.use_spm_dest_room:
+                # First propose a global graph action.  SPM predicts the state
+                # around that node and CrossPredState injects it before the
+                # final dynamic-fusion action is scored.
+                a1_nav_out = self.vln_bert('navigation', nav_inputs)
+                a1_nav_logits = a1_nav_out['global_logits']
+                _, a_t = a1_nav_logits.max(1)
+                a_t = a_t.detach()
+                a1_nav_vpids = [
+                    vps[index]
+                    for vps, index in zip(
+                        nav_inputs['gmap_vpids'], a_t
+                    )
+                ]
+                a1_gmap_embeds = torch.stack([
+                    embeds[index]
+                    for embeds, index in zip(
+                        a1_nav_out['gmap_embeds'], a_t
+                    )
+                ])
+                selected_view_fts = self._selected_view_features(
+                    gmaps, a1_nav_vpids
+                )
+
+                spm_kwargs = {}
+                if train_ml is not None:
+                    spm_kwargs['target_visual_fts'] = \
+                        self._destination_visual_features(obs)
+                else:
+                    spm_kwargs['target_room_type_fts'] = \
+                        self._destination_room_type_features(obs)
+
+                pred_future_state_fts, mu1, log_var1 = self.spm_cvae(
+                    selected_view_fts,
+                    nav_inputs['txt_embeds'],
+                    nav_inputs['txt_masks'],
+                    a1_gmap_embeds,
+                    **spm_kwargs
+                )
+                nav_inputs['pred_action_pano_fts'] = \
+                    pred_future_state_fts[:, :1].detach()
+                nav_inputs.update(a1_nav_out)
+                nav_outs = self.vln_bert('final_action', nav_inputs)
+
+            elif self.cvae_pre_ns:
                 # predict the first action and get condition features
                 a1_nav_out = self.vln_bert('navigation', nav_inputs)
                 
@@ -518,53 +792,72 @@ class GMapObjectNavAgent(Seq2SeqAgent):
                 # print(F.cross_entropy(obj_logits, obj_targets, reduction='none'))
                 # print(t, 'og_loss', og_loss.item(), self.criterion(obj_logits, obj_targets).item())
 
-                if self.cvae_pre_ns:
-                    if not self.interval or (self.interval and (self.now_iter % 2000) < 200):
-                        future_targets, future_masks = self._future_state_targets(
-                            obs, a1_nav_vpids, ended
-                        )
-                        step_mse = F.mse_loss(
-                            pred_future_state_fts,
-                            future_targets,
-                            reduction='none',
-                        ).mean(dim=-1)
-                        discounts = torch.pow(
-                            torch.full(
-                                (self.args.pred_horizon,),
-                                self.args.multistep_loss_gamma,
-                                dtype=torch.float32,
-                                device=self.device,
-                            ),
-                            torch.arange(
-                                self.args.pred_horizon,
-                                dtype=torch.float32,
-                                device=self.device,
-                            ),
-                        )
-                        weighted_masks = future_masks * discounts.unsqueeze(0)
-                        self.world_recon_numerator += (
-                            step_mse * weighted_masks
-                        ).sum()
-                        self.world_recon_denominator += weighted_masks.sum()
+                if self.use_spm_dest_room:
+                    pre_nav_targets = self._teacher_action(
+                        obs,
+                        nav_inputs['gmap_vpids'],
+                        ended,
+                        visited_masks=nav_inputs['gmap_visited_masks'],
+                    )
+                    ml_loss += self.args.pre_action_loss_weight * \
+                        self.criterion(a1_nav_logits, pre_nav_targets)
 
-                        kl_per_sample = -0.5 * (
-                            1 + log_var1 - mu1.pow(2) - log_var1.exp()
-                        ).mean(dim=(1, 2))
-                        valid_samples = future_masks.any(dim=1).float()
-                        self.world_kl_numerator += (
-                            kl_per_sample * valid_samples
-                        ).sum()
-                        self.world_kl_denominator += valid_samples.sum()
+                if self.use_aux_world_model and (
+                    not self.interval or
+                    (self.interval and (self.now_iter % 2000) < 200)
+                ):
+                    if self.use_spm_dest_room:
+                        future_targets, future_masks = \
+                            self._spm_future_state_targets(
+                                obs, a1_nav_vpids, ended
+                            )
+                    else:
+                        future_targets, future_masks = \
+                            self._future_state_targets(
+                                obs, a1_nav_vpids, ended
+                            )
+                    step_mse = F.mse_loss(
+                        pred_future_state_fts,
+                        future_targets,
+                        reduction='none',
+                    ).mean(dim=-1)
+                    discounts = torch.pow(
+                        torch.full(
+                            (self.args.pred_horizon,),
+                            self.args.multistep_loss_gamma,
+                            dtype=torch.float32,
+                            device=self.device,
+                        ),
+                        torch.arange(
+                            self.args.pred_horizon,
+                            dtype=torch.float32,
+                            device=self.device,
+                        ),
+                    )
+                    weighted_masks = future_masks * discounts.unsqueeze(0)
+                    self.world_recon_numerator += (
+                        step_mse * weighted_masks
+                    ).sum()
+                    self.world_recon_denominator += weighted_masks.sum()
 
-                        for k in range(self.args.pred_horizon):
-                            k_mask = future_masks[:, k]
-                            if k_mask.sum().item() > 0:
-                                k_loss = (
-                                    step_mse[:, k] * k_mask
-                                ).sum() / k_mask.sum()
-                                self.logs['world_model_mse_k%d' % (k + 1)].append(
-                                    k_loss.detach().item()
-                                )
+                    kl_per_sample = -0.5 * (
+                        1 + log_var1 - mu1.pow(2) - log_var1.exp()
+                    ).mean(dim=(1, 2))
+                    valid_samples = future_masks.any(dim=1).float()
+                    self.world_kl_numerator += (
+                        kl_per_sample * valid_samples
+                    ).sum()
+                    self.world_kl_denominator += valid_samples.sum()
+
+                    for k in range(self.args.pred_horizon):
+                        k_mask = future_masks[:, k]
+                        if k_mask.sum().item() > 0:
+                            k_loss = (
+                                step_mse[:, k] * k_mask
+                            ).sum() / k_mask.sum()
+                            self.logs[
+                                'world_model_mse_k%d' % (k + 1)
+                            ].append(k_loss.detach().item())
                                                    
             # Determinate the next navigation viewpoint
             if self.feedback == 'teacher':
