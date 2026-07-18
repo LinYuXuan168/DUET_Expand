@@ -13,6 +13,46 @@ from reverie.parser import parse_args  # noqa: E402
 
 class ReverieParserTest(unittest.TestCase):
 
+    def test_aux_world_models_enable_cross_pred_state(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            room_file = Path(tmpdir) / 'room.tsv'
+            room_file.write_text('placeholder')
+
+            cases = (
+                ('plain', []),
+                (
+                    'legacy',
+                    [
+                        '--use_world_model',
+                        '--vae_ckpt_file', str(Path(tmpdir) / 'vae.pth'),
+                        '--image_feat_size', '768',
+                        '--obj_feat_size', '768',
+                    ],
+                ),
+                (
+                    'spm',
+                    [
+                        '--use_spm_dest_room',
+                        '--image_feat_size', '768',
+                        '--room_type_feat_file', str(room_file),
+                    ],
+                ),
+            )
+
+            for name, model_args in cases:
+                with self.subTest(name=name):
+                    output_dir = Path(tmpdir) / name
+                    with mock.patch.object(sys, 'argv', [
+                        'main_nav_obj.py',
+                        '--output_dir', str(output_dir),
+                        *model_args,
+                    ]):
+                        args = parse_args()
+                    self.assertEqual(
+                        args.cvae_pre_ns,
+                        name in ('legacy', 'spm'),
+                    )
+
     def test_world_model_flags_are_mutually_exclusive(self):
         with mock.patch.object(sys, 'argv', [
             'main_nav_obj.py',

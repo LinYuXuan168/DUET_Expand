@@ -164,6 +164,12 @@ def parse_args():
 def postprocess_args(args):
     ROOTDIR = args.root_dir
 
+    # Both REVERIE auxiliary world models call VLN-BERT's ``final_action``
+    # path, which requires CrossPredState to be constructed with the model.
+    # Keep the legacy configuration name because it is consumed by
+    # models/vlnbert_init.py and existing checkpoints.
+    args.cvae_pre_ns = args.use_world_model or args.use_spm_dest_room
+
     repo_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
     if args.room_type_feat_file is None:
         args.room_type_feat_file = os.path.join(

@@ -98,16 +98,15 @@ writes `REVERIE_dest_room_type.json` there without changing the source
 annotations. Use `--annotation-dir`, `--output`, `--splits`, or
 `--debug-jsonl` to override those paths or retain rule-level diagnostics.
 
-The launcher resolves both `duet` and its sibling `datasets` directory, so it
-can be called from any working directory:
+Edit the paths and basic settings at the top of the launcher, then run it from
+`map_nav_src`:
 
 ```bash
-bash map_nav_src/scripts/run_reverie_spm_dest.sh
-MODE=test bash map_nav_src/scripts/run_reverie_spm_dest.sh
+cd map_nav_src
+bash scripts/run_reverie_spm_dest.sh
 ```
 
-Common overrides are `DATA_ROOT`, `DEST_ROOM_TYPE_FILE`,
-`ROOM_TYPE_FEAT_FILE`, `BERT_CKPT_FILE`, `RESUME_FILE`, `OUTDIR`,
-`CUDA_DEVICE`, `SEED`, and `BATCH_SIZE`. To resume training from a checkpoint,
-set `RESUME_FILE` and run the same launcher; `MODE=test` uses `RESUME_FILE`
-directly for evaluation/submission.
+Set `mode=train` for training or `mode=test` for evaluation/submission. The
+dataset root, destination-room mapping, room-type feature, pretrained model,
+resume checkpoint, GPU, seed, and batch size can all be changed directly in
+the script.
