@@ -20,7 +20,12 @@ ngpus=1
 seed=0
 batch_size=4
 
+pred_horizon=3
+multistep_loss_gamma=0.8
+world_model_beta=0.0
+
 name=${train_alg}-${features}-spm-dest-seed.${seed}
+name=${name}-k${pred_horizon}-g${multistep_loss_gamma}-beta${world_model_beta}
 outdir=${DATA_ROOT}/REVERIE/exprs_map/finetune/${name}
 resume_file=${outdir}/ckpts/best_val_unseen
 
@@ -68,9 +73,9 @@ flag="--root_dir ${DATA_ROOT}
       --dest_room_type_file ${DEST_ROOM_TYPE_FILE}
       --room_type_feat_file ${ROOM_TYPE_FEAT_FILE}
       --room_type_feat_size 2048
-      --pred_horizon 1
-      --multistep_loss_gamma 1.0
-      --world_model_beta 0.0
+      --pred_horizon ${pred_horizon}
+      --multistep_loss_gamma ${multistep_loss_gamma}
+      --world_model_beta ${world_model_beta}
       --pre_action_loss_weight 1.0"
 
 if [ "${mode}" = "train" ]; then

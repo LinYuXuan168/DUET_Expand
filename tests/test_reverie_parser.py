@@ -97,6 +97,22 @@ class ReverieParserTest(unittest.TestCase):
                 ):
                     parse_args()
 
+    def test_spm_defaults_to_three_step_horizon(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            room_file = Path(tmpdir) / 'room.tsv'
+            room_file.write_text('placeholder')
+            output_dir = Path(tmpdir) / 'output'
+            with mock.patch.object(sys, 'argv', [
+                'main_nav_obj.py',
+                '--use_spm_dest_room',
+                '--image_feat_size', '768',
+                '--room_type_feat_file', str(room_file),
+                '--output_dir', str(output_dir),
+            ]):
+                args = parse_args()
+        self.assertEqual(args.pred_horizon, 3)
+        self.assertEqual(args.multistep_loss_gamma, 0.8)
+
 
 if __name__ == '__main__':
     unittest.main()

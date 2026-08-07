@@ -32,7 +32,7 @@ class SPMConditionalVAETest(unittest.TestCase):
             room_type_feat_size=2048,
             state_dim=768,
             semantic_dim=256,
-            pred_horizon=1,
+            pred_horizon=3,
         )
         model.eval()
         inputs = self._inputs()
@@ -51,8 +51,8 @@ class SPMConditionalVAETest(unittest.TestCase):
             room_out, room_mu, room_log_var,
         ):
             self.assertTrue(math.isfinite(tensor.float().mean().item()))
-        self.assertEqual(tuple(visual_out.shape), (2, 1, 768))
-        self.assertEqual(tuple(room_out.shape), (2, 1, 768))
+        self.assertEqual(tuple(visual_out.shape), (2, 3, 768))
+        self.assertEqual(tuple(room_out.shape), (2, 3, 768))
 
     def test_visual_target_supports_backward(self):
         from models.cvae import SPMConditionalVAE
@@ -62,7 +62,7 @@ class SPMConditionalVAETest(unittest.TestCase):
             room_type_feat_size=2048,
             state_dim=768,
             semantic_dim=256,
-            pred_horizon=1,
+            pred_horizon=3,
         )
         model.train()
         output, mu, log_var = model(
@@ -75,6 +75,9 @@ class SPMConditionalVAETest(unittest.TestCase):
         self.assertTrue(any(
             parameter.grad is not None for parameter in model.parameters()
         ))
+        decoder_grad = model.decoder[-1].weight.grad.reshape(3, 768, -1)
+        for step in range(3):
+            self.assertGreater(decoder_grad[step].abs().sum().item(), 0.0)
 
 
 if __name__ == '__main__':

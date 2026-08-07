@@ -15,6 +15,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 
 from utils.distributed import is_default_gpu
 from utils.logger import print_progress
+from models.world_model_utils import migrate_decoder_horizon
 
 
 class BaseAgent(object):
@@ -323,7 +324,7 @@ class Seq2SeqAgent(BaseAgent):
                 'state_dict': model.state_dict(),
                 'optimizer': optimizer.state_dict(),
             }
-            if name == 'cvae':
+            if name in ('cvae', 'spm_cvae'):
                 states[name]['pred_horizon'] = self.args.pred_horizon
         all_tuple = [("vln_bert", self.vln_bert, self.vln_bert_optimizer),
                      ("critic", self.critic, self.critic_optimizer)]
@@ -353,54 +354,6 @@ class Seq2SeqAgent(BaseAgent):
                 for k, v in state_dict.items()
             }
 
-        def migrate_cvae_horizon(state_dict, checkpoint_state, model_keys):
-            prefix = 'module.' if any(
-                k.startswith('module.') for k in model_keys
-            ) else ''
-            weight_key = prefix + 'decoder.7.weight'
-            bias_key = prefix + 'decoder.7.bias'
-            if weight_key not in state_dict or bias_key not in state_dict:
-                raise RuntimeError(
-                    'CVAE checkpoint is missing its final decoder parameters'
-                )
-
-            output_rows = state_dict[weight_key].shape[0]
-            if output_rows % 768 != 0:
-                raise RuntimeError(
-                    'Cannot infer CVAE horizon from output dimension %d' % output_rows
-                )
-            inferred_horizon = output_rows // 768
-            checkpoint_horizon = checkpoint_state.get(
-                'pred_horizon', inferred_horizon
-            )
-            if checkpoint_horizon != inferred_horizon:
-                raise RuntimeError(
-                    'CVAE checkpoint metadata says horizon %d but its output layer '
-                    'has horizon %d' % (checkpoint_horizon, inferred_horizon)
-                )
-
-            target_horizon = self.args.pred_horizon
-            if checkpoint_horizon == target_horizon:
-                return state_dict, False
-            if checkpoint_horizon != 1:
-                raise RuntimeError(
-                    'Cannot load CVAE horizon %d into horizon %d; only legacy '
-                    'single-step checkpoints can be expanded' % (
-                        checkpoint_horizon, target_horizon
-                    )
-                )
-
-            state_dict = dict(state_dict)
-            state_dict[weight_key] = state_dict[weight_key].repeat(
-                target_horizon, 1
-            )
-            state_dict[bias_key] = state_dict[bias_key].repeat(target_horizon)
-            print(
-                'Expanded legacy single-step CVAE output layer to horizon %d' %
-                target_horizon
-            )
-            return state_dict, True
-
         def recover_state(name, model, optimizer):
             if name not in states:
                 if name == 'spm_cvae':
@@ -418,10 +371,25 @@ class Seq2SeqAgent(BaseAgent):
                 states[name]['state_dict'], model_keys
             )
             migrated_horizon = False
-            if name == 'cvae':
-                state_dict, migrated_horizon = migrate_cvae_horizon(
-                    state_dict, states[name], model_keys
+            if name in ('cvae', 'spm_cvae'):
+                output_layer = {
+                    'cvae': 'decoder.7',
+                    'spm_cvae': 'decoder.6',
+                }[name]
+                state_dict, migrated_horizon = migrate_decoder_horizon(
+                    state_dict,
+                    states[name],
+                    model_keys,
+                    self.args.pred_horizon,
+                    output_layer,
+                    name,
                 )
+                if migrated_horizon:
+                    print(
+                        'Expanded single-step %s output layer to horizon %d' % (
+                            name, self.args.pred_horizon
+                        )
+                    )
 
             load_keys = set(state_dict.keys())
             if model_keys != load_keys:
@@ -456,7 +424,8 @@ class Seq2SeqAgent(BaseAgent):
             if self.args.resume_optimizer:
                 if migrated_horizon:
                     print(
-                        'Skipping CVAE optimizer restore after horizon migration'
+                        'Skipping %s optimizer restore after horizon migration' %
+                        name
                     )
                 else:
                     optimizer.load_state_dict(states[name]['optimizer'])

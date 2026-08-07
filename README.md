@@ -87,6 +87,15 @@ Validation and test use a 2048-D destination-room prototype. The legacy
 `--use_world_model` CVAE and `--use_spm_dest_room` are separate, mutually
 exclusive experiments.
 
+The REVERIE SPM launcher predicts three 768-D states in parallel. K1 is the
+preselected graph node and is detached before it conditions the final action;
+K2 and K3 are the next two nodes on the shortest path to the ground-truth
+destination and are used only as auxiliary reconstruction targets. Their MSE
+weights are `1`, `0.8`, and `0.64`, respectively. Missing future steps are
+masked, and the launcher keeps the KL weight at zero while still logging it.
+Single-step SPM checkpoints are expanded to three decoder outputs when loaded;
+the migrated auxiliary optimizer state is intentionally not restored.
+
 From the `duet` directory, build one external mapping for all official splits:
 
 ```bash
@@ -109,4 +118,5 @@ bash scripts/run_reverie_spm_dest.sh
 Set `mode=train` for training or `mode=test` for evaluation/submission. The
 dataset root, destination-room mapping, room-type feature, pretrained model,
 resume checkpoint, GPU, seed, and batch size can all be changed directly in
-the script.
+the script. The default experiment name includes `k3-g0.8-beta0.0` so that it
+does not overwrite the earlier single-step experiment.

@@ -30,6 +30,11 @@ from models.cvae import (
     SPMConditionalVAE,
     extract_encoder_weights,
 )
+from models.world_model_utils import (
+    first_prediction_for_decision,
+    multistep_reconstruction_terms,
+    select_future_viewpoints,
+)
 
 
 class GMapObjectNavAgent(Seq2SeqAgent):
@@ -246,14 +251,14 @@ class GMapObjectNavAgent(Seq2SeqAgent):
             if hasattr(self.spm_cvae, 'module') else self.spm_cvae
 
         for i, ob in enumerate(obs):
-            future_vpids = []
-            pre_action_vpid = pre_action_vpids[i]
-            if not ended[i] and pre_action_vpid is not None:
-                future_vpids = self.env.shortest_paths[
-                    ob['scan']
-                ][pre_action_vpid][ob['gt_path'][-1]][
-                    :self.args.pred_horizon
-                ]
+            future_vpids = select_future_viewpoints(
+                self.env.shortest_paths,
+                ob['scan'],
+                pre_action_vpids[i],
+                ob['gt_path'][-1],
+                ended[i],
+                self.args.pred_horizon,
+            )
 
             step_targets, step_masks = [], []
             for step in range(self.args.pred_horizon):
@@ -560,20 +565,14 @@ class GMapObjectNavAgent(Seq2SeqAgent):
         latent_dim = self.freeze_encoder.latent_dim
 
         for i, ob in enumerate(obs):
-            future_vpids = []
-            pre_action_vpid = pre_action_vpids[i]
-            if not ended[i] and pre_action_vpid is not None:
-                goal_vpid = ob['gt_path'][-1]
-                try:
-                    future_vpids = self.env.shortest_paths[
-                        ob['scan']
-                    ][pre_action_vpid][goal_vpid][:horizon]
-                except KeyError as exc:
-                    raise RuntimeError(
-                        "No path from preselected viewpoint %s to goal %s in scan %s" % (
-                            pre_action_vpid, goal_vpid, ob['scan']
-                        )
-                    ) from exc
+            future_vpids = select_future_viewpoints(
+                self.env.shortest_paths,
+                ob['scan'],
+                pre_action_vpids[i],
+                ob['gt_path'][-1],
+                ended[i],
+                horizon,
+            )
 
             step_targets, step_masks = [], []
             for k in range(horizon):
@@ -706,7 +705,7 @@ class GMapObjectNavAgent(Seq2SeqAgent):
                     **spm_kwargs
                 )
                 nav_inputs['pred_action_pano_fts'] = \
-                    pred_future_state_fts[:, :1].detach()
+                    first_prediction_for_decision(pred_future_state_fts)
                 nav_inputs.update(a1_nav_out)
                 nav_outs = self.vln_bert('final_action', nav_inputs)
 
@@ -733,7 +732,9 @@ class GMapObjectNavAgent(Seq2SeqAgent):
                     a1_gmap_embeds,
                 )
 
-                a1_pano_fts = pred_future_state_fts[:, :1, :].detach()
+                a1_pano_fts = first_prediction_for_decision(
+                    pred_future_state_fts
+                )
                 nav_inputs['pred_action_pano_fts'] = a1_pano_fts
                 nav_inputs.update(a1_nav_out)
 
@@ -816,29 +817,18 @@ class GMapObjectNavAgent(Seq2SeqAgent):
                             self._future_state_targets(
                                 obs, a1_nav_vpids, ended
                             )
-                    step_mse = F.mse_loss(
+                    (
+                        recon_numerator,
+                        recon_denominator,
+                        step_mse,
+                    ) = multistep_reconstruction_terms(
                         pred_future_state_fts,
                         future_targets,
-                        reduction='none',
-                    ).mean(dim=-1)
-                    discounts = torch.pow(
-                        torch.full(
-                            (self.args.pred_horizon,),
-                            self.args.multistep_loss_gamma,
-                            dtype=torch.float32,
-                            device=self.device,
-                        ),
-                        torch.arange(
-                            self.args.pred_horizon,
-                            dtype=torch.float32,
-                            device=self.device,
-                        ),
+                        future_masks,
+                        self.args.multistep_loss_gamma,
                     )
-                    weighted_masks = future_masks * discounts.unsqueeze(0)
-                    self.world_recon_numerator += (
-                        step_mse * weighted_masks
-                    ).sum()
-                    self.world_recon_denominator += weighted_masks.sum()
+                    self.world_recon_numerator += recon_numerator
+                    self.world_recon_denominator += recon_denominator
 
                     kl_per_sample = -0.5 * (
                         1 + log_var1 - mu1.pow(2) - log_var1.exp()
